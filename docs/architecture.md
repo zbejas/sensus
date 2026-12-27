@@ -293,9 +293,11 @@ The opt-in cloud tunnel (`cloud/`) is the one control-plane egress exception: af
 `sensus cloud pair`, `serve` starts an outbound WSS to the pinned origin, with the
 typed broker enforcing the host policy through the `TUNNEL_OPS` op → scope table
 (`cloud/ops.ts`). Besides terminal/chat streams it exposes bounded, path-free
-transcript and memory reads; transcript deletion is off unless the host-local
-`deleteTranscripts` flag is set. It is off until paired, and a paired tunnel
-pins the daemon so the panel can reach it after a reconnect ([`auth.md`](auth.md)).
+transcript and memory reads; when the host-local `readFiles` flag is set it also exposes
+bounded, read-only file ops constrained to the `allowedCwd` roots. Transcript deletion is
+off unless the host-local `deleteTranscripts` flag is set. It is off until paired, and a
+paired tunnel pins the daemon so the panel can reach it after a reconnect
+([`auth.md`](auth.md)).
 When pairing runs with no daemon, `cloud pair` installs/enables the matching
 service before waiting for the tunnel: the user unit (attempting lingering), or
 the root system unit in a root shell / with `--root`. It falls back to a

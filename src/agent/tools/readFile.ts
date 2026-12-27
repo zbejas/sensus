@@ -92,19 +92,36 @@ export interface TextWindow {
 }
 export type TextWindowResult = TextWindow | { ok: false; error: string }
 
+export interface TextWindowBounds {
+  /** Files at or below this size take the whole-file path; larger ones stream. */
+  maxWholeFileBytes?: number
+  /** Maximum bytes scanned while seeking a line window in a large file. */
+  maxScanBytes?: number
+  /** Maximum line-window characters/bytes retained for the requested range. */
+  maxRetainedBytes?: number
+}
+
 /**
  * Read a regular text file's line window (`offset` 1-based, `limit` optional),
  * without ever loading a whole large file. Small files take the exact
  * whole-file path; larger files stream in chunks and retain only the requested
- * lines (bounded by FILE_READ_MAX_BYTES), scanning at most SCAN_MAX_BYTES to
- * reach the offset. Non-regular files are refused.
+ * lines (bounded by the retained cap), scanning at most the scan cap to reach
+ * the offset. Non-regular files are refused without opening them.
  */
-export function readTextWindow(fullPath: string, offset: number, limit: number | null): TextWindowResult {
+export function readTextWindow(
+  fullPath: string,
+  offset: number,
+  limit: number | null,
+  bounds: TextWindowBounds = {},
+): TextWindowResult {
   const g = regularFileOrError(fullPath)
   if (!g.ok) return { ok: false, error: g.error }
+  const wholeCap = Math.max(1, Math.floor(bounds.maxWholeFileBytes ?? FILE_READ_MAX_BYTES))
+  const scanCap = Math.max(1, Math.floor(bounds.maxScanBytes ?? SCAN_MAX_BYTES))
+  const retainedCap = Math.max(1, Math.floor(bounds.maxRetainedBytes ?? FILE_READ_MAX_BYTES))
   const start = Math.max(0, offset - 1)
   const end = limit !== null ? start + limit : Infinity
-  if (g.size <= FILE_READ_MAX_BYTES) {
+  if (g.size <= wholeCap) {
     let content: string
     try {
       content = readFileSync(fullPath, "utf8")
@@ -117,11 +134,17 @@ export function readTextWindow(fullPath: string, offset: number, limit: number |
     const more = limit !== null && all.length > start + limit
     return { ok: true, lines, more }
   }
-  return streamWindow(fullPath, start, end)
+  return streamWindow(fullPath, start, end, scanCap, retainedCap)
 }
 
 /** Streaming line-window read for a file larger than the whole-file cap. */
-function streamWindow(fullPath: string, start: number, end: number): TextWindowResult {
+function streamWindow(
+  fullPath: string,
+  start: number,
+  end: number,
+  scanCap: number,
+  retainedCap: number,
+): TextWindowResult {
   let fd: number | null = null
   try {
     fd = openSync(fullPath, "r")
@@ -136,12 +159,12 @@ function streamWindow(fullPath: string, start: number, end: number): TextWindowR
     let capped = false
     let pos = 0
     for (;;) {
-      if (scanned >= SCAN_MAX_BYTES) {
+      if (scanned >= scanCap) {
         capped = true
         more = true
         break
       }
-      const want = Math.min(READ_CHUNK_BYTES, SCAN_MAX_BYTES - scanned)
+      const want = Math.min(READ_CHUNK_BYTES, scanCap - scanned)
       const n = readSync(fd, buf, 0, want, pos)
       if (n <= 0) break
       pos += n
@@ -151,7 +174,7 @@ function streamWindow(fullPath: string, start: number, end: number): TextWindowR
       // line (no newlines) must not trigger a repeated full-buffer scan.
       if (!text.includes("\n")) {
         carry += text
-        if (carry.length >= SCAN_MAX_BYTES) {
+        if (carry.length >= scanCap) {
           capped = true
           more = true
           break
@@ -176,7 +199,7 @@ function streamWindow(fullPath: string, start: number, end: number): TextWindowR
       }
       if (stop) break
       // A run-away whole-file read on a huge file is itself capped.
-      if (retained >= FILE_READ_MAX_BYTES) {
+      if (retained >= retainedCap) {
         more = true
         capped = true
         break

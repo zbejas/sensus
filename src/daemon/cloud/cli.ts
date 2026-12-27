@@ -10,7 +10,7 @@
 
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 import { createInterface } from "node:readline/promises"
 import { errorMessage, isRecord } from "../../core/util.ts"
 import { loadOrCreateIdentity, readIdentity } from "../../auth/identity.ts"
@@ -142,7 +142,7 @@ const USAGE = `sensus cloud — pair this host with a Sensus Cloud panel
 
 Usage:
   sensus cloud pair --cloud <url> [--code <CODE>] [--allow <scopes>] [--allow-root] [--no-wait] [--no-service] [--no-linger] [--root|--user]
-  sensus cloud scopes [--allow <scopes>] [--delete-transcripts on|off] [--update on|off] [--allow-root] [--json]
+  sensus cloud scopes [--allow <scopes>] [--delete-transcripts on|off] [--update on|off] [--read-files on|off] [--allow-cwd <paths>] [--allow-root] [--json]
   sensus cloud status [--json]
   sensus cloud doctor [--json]
   sensus cloud disable | enable
@@ -174,6 +174,10 @@ trash and disappear from search; off by default.
 Updates: --update on allows the cloud to replace the Sensus binary and restart
 the daemon (needs the control scope too). Live shells, chats, and running turns
 end when it restarts; off by default.
+Files: --read-files on allows the cloud to list, read, and search files under
+the allowed roots; off by default. --allow-cwd takes comma-separated absolute
+directories (an empty value clears them), which are also the terminal.open cwd
+allowlist.
 Root: pairing as root is refused unless --allow-root (or an interactive yes).
 Run as the Unix user whose daemon should be controlled.
 `
@@ -239,7 +243,7 @@ async function askText(question: string): Promise<string> {
 const PAIRING_DEFAULT_SCOPES: Scope[] = ["view", "chat", "control"]
 
 /** The opt-in flags a pairing preset may set; absent means "preserve". */
-type PairingFlagPatch = Partial<Pick<AuthPolicy, "startDaemon" | "deleteTranscripts" | "updateDaemon">>
+type PairingFlagPatch = Partial<Pick<AuthPolicy, "startDaemon" | "deleteTranscripts" | "updateDaemon" | "readFiles">>
 
 interface ScopeChoice {
   scopes: Scope[]
@@ -833,13 +837,22 @@ async function scopesCommand(
   const allowRaw = stringFlag(flags.values, "allow")
   const deleteRaw = stringFlag(flags.values, "delete-transcripts")
   const updateRaw = stringFlag(flags.values, "update")
-  if (allowRaw === undefined && deleteRaw === undefined && updateRaw === undefined) {
+  const readFilesRaw = stringFlag(flags.values, "read-files")
+  const allowCwdRaw = stringFlag(flags.values, "allow-cwd")
+  if (
+    allowRaw === undefined &&
+    deleteRaw === undefined &&
+    updateRaw === undefined &&
+    readFilesRaw === undefined &&
+    allowCwdRaw === undefined
+  ) {
     if (flags.values.get("json") === true) {
       io.out(JSON.stringify(read.policy, null, 2))
     } else {
       io.out(`sensus cloud: scopes      ${read.policy.scopes.join(",")}`)
       io.out(`sensus cloud: allowed cwd ${read.policy.allowedCwd.length > 0 ? read.policy.allowedCwd.join(", ") : "(none)"}`)
       io.out(`sensus cloud: start daemon ${read.policy.startDaemon ? "yes" : "no"}`)
+      io.out(`sensus cloud: read files  ${read.policy.readFiles ? "on (cloud may list/read/search files under the allowed roots)" : "off"}`)
       io.out(
         `sensus cloud: delete transcripts ${read.policy.deleteTranscripts ? "on (permanent, no trash)" : "off"}`,
       )
@@ -880,6 +893,28 @@ async function scopesCommand(
     updateEnabled = value === "on"
     next = { ...next, updateDaemon: updateEnabled }
   }
+  let readFilesEnabled: boolean | null = null
+  if (readFilesRaw !== undefined) {
+    const value = readFilesRaw.trim().toLowerCase()
+    if (value !== "on" && value !== "off") {
+      io.err("sensus cloud scopes: --read-files wants `on` or `off`")
+      return 1
+    }
+    readFilesEnabled = value === "on"
+    next = { ...next, readFiles: readFilesEnabled }
+  }
+  let allowCwdChanged = false
+  if (allowCwdRaw !== undefined) {
+    const raw = allowCwdRaw.trim()
+    const entries = raw === "" ? [] : raw.split(",").map((path) => path.trim()).filter((path) => path.length > 0)
+    const relative = entries.find((path) => !isAbsolute(path))
+    if (relative !== undefined) {
+      io.err(`sensus cloud scopes: --allow-cwd paths must be absolute: ${relative}`)
+      return 1
+    }
+    allowCwdChanged = true
+    next = { ...next, allowedCwd: entries }
+  }
 
   const uid = opts.uid ?? safeUid() ?? -1
   const env = opts.env ?? process.env
@@ -891,7 +926,27 @@ async function scopesCommand(
     io.err(`sensus cloud scopes: ${written.error}`)
     return 1
   }
-  io.out(`sensus cloud: scopes ${next.scopes.join(",")}`)
+  const persisted = readPolicy(home)
+  const effective = persisted.ok ? persisted.policy : next
+  io.out(`sensus cloud: scopes ${effective.scopes.join(",")}`)
+  if (allowCwdChanged) {
+    io.out(
+      `sensus cloud: allowed cwd ${effective.allowedCwd.length > 0 ? effective.allowedCwd.join(", ") : "(none)"}`,
+    )
+  }
+  if (readFilesEnabled !== null) {
+    io.out(
+      `sensus cloud: read files  ${readFilesEnabled ? "on (cloud may list/read/search files under the allowed roots)" : "off"}`,
+    )
+  }
+  if (readFilesEnabled === true) {
+    io.err("sensus cloud: warning: read-only file access is on: the cloud can list, read, and search files under the allowed roots.")
+    if (effective.allowedCwd.length === 0) {
+      io.err("sensus cloud:          no allowed roots are set yet; add them with --allow-cwd (file access stays unavailable until then).")
+    } else {
+      io.err("sensus cloud:          allowed roots: " + effective.allowedCwd.join(", "))
+    }
+  }
   if (deleteEnabled !== null) io.out(`sensus cloud: delete transcripts ${deleteEnabled ? "on" : "off"}`)
   if (deleteEnabled === true) {
     io.err("sensus cloud: warning: transcript deletion is permanent — deleted transcripts are removed with no trash")

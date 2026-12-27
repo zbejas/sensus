@@ -3,7 +3,10 @@
  * unpaired = no egress invariant, and the tunnel's terminal 401 handling.
  */
 
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, join } from "node:path"
 import { NoopEventSink, MemoryStore } from "../../../src/engine/index.ts"
 import { createDaemonApp, type DaemonInfo } from "../../../src/daemon/index.ts"
 import {
@@ -14,6 +17,16 @@ import {
   CLOUD_CHAT_TASK_DESCRIPTION_MAX_CHARS,
   CLOUD_CHAT_TASK_MAX_COUNT,
   CLOUD_CHAT_TASK_TITLE_MAX_CHARS,
+  FILE_GREP_DEFAULT_LIMIT,
+  FILE_GREP_MAX_DEPTH,
+  FILE_GREP_MAX_LINE_CHARS,
+  FILE_GREP_MAX_TOTAL_BYTES,
+  FILE_GREP_MAX_WALK_ENTRIES,
+  FILE_GREP_REGEX_MAX_LINE_CHARS,
+  FILE_LIST_MAX_ENTRIES,
+  FILE_READ_MAX_BYTES,
+  FILE_READ_MAX_LIMIT,
+  FILE_READ_MAX_SCAN_BYTES,
   RelayBroker,
 } from "../../../src/daemon/cloud/broker.ts"
 import type { ConnectorToCloud } from "../../../src/daemon/cloud/protocol.ts"
@@ -816,6 +829,401 @@ describe("cloud tunnel daemon.update advertisement", () => {
     const features = await helloFeatures({ ...defaultPolicy(), scopes: ["view"] })
     expect(features).toContain("chat.tasks")
   })
+
+  test("advertises files.read only when readFiles is on and allowedCwd is non-empty", async () => {
+    const enabled = await helloFeatures({ ...defaultPolicy(), scopes: ["view"], readFiles: true, allowedCwd: ["/tmp"] })
+    expect(enabled).toContain("files.read")
+
+    const noRoots = await helloFeatures({ ...defaultPolicy(), scopes: ["view"], readFiles: true, allowedCwd: [] })
+    expect(noRoots).not.toContain("files.read")
+
+    const disabled = await helloFeatures({ ...defaultPolicy(), scopes: ["view"], readFiles: false, allowedCwd: ["/tmp"] })
+    expect(disabled).not.toContain("files.read")
+
+    const noView = await helloFeatures({ ...defaultPolicy(), scopes: [], readFiles: true, allowedCwd: ["/tmp"] })
+    expect(noView).not.toContain("files.read")
+  })
+})
+
+const fileTempDirs: string[] = []
+
+function fileTempRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), "sensus-cloud-files-"))
+  fileTempDirs.push(dir)
+  return realpathSync(dir)
+}
+
+afterEach(() => {
+  for (const dir of fileTempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function fileBroker(policy: Partial<AuthPolicy> = {}): RelayBroker {
+  return new RelayBroker({
+    policy: { ...defaultPolicy(), scopes: ["view"], readFiles: true, ...policy },
+    discover: async () => ({ ok: false, code: "daemon_socket_missing", message: "not running", state: "stopped" }),
+    dataDir: "/nonexistent-cloud-files",
+  })
+}
+
+function fileFixture(): { root: string; outside: string } {
+  const root = fileTempRoot()
+  const outside = fileTempRoot()
+  writeFileSync(join(root, "alpha.txt"), "alpha\nbeta\ngamma\n")
+  mkdirSync(join(root, "sub"), { recursive: true })
+  writeFileSync(join(root, "sub", "nested.txt"), "nested line\nAlpha here\n")
+  mkdirSync(join(root, ".git"), { recursive: true })
+  writeFileSync(join(root, ".git", "config"), "ALPHA_GIT\n")
+  mkdirSync(join(root, "node_modules", "pkg"), { recursive: true })
+  writeFileSync(join(root, "node_modules", "pkg", "readme.md"), "ALPHA_NODE_MODULES\n")
+  writeFileSync(join(root, "binary.bin"), Buffer.concat([Buffer.from("ALPHA"), Buffer.from([0]), Buffer.from("more")]))
+  writeFileSync(join(root, "large.txt"), "ALPHA" + "x".repeat(1024 * 1024))
+  const secret = join(outside, "secret.txt")
+  writeFileSync(secret, "TOP SECRET\n")
+  symlinkSync(secret, join(root, "escape.txt"))
+  symlinkSync(join(root, "alpha.txt"), join(root, "inside-link.txt"))
+  mkdirSync(join(outside, "dir"), { recursive: true })
+  writeFileSync(join(outside, "dir", "hidden.txt"), "ALPHA_HIDDEN\n")
+  symlinkSync(join(outside, "dir"), join(root, "escape-dir"))
+  return { root, outside }
+}
+
+describe("cloud read-only file ops", () => {
+  test("refuse without readFiles or view, and when allowedCwd is empty", async () => {
+    const root = fileTempRoot()
+    writeFileSync(join(root, "a.txt"), "hello\n")
+    const disabled = fileBroker({ readFiles: false, allowedCwd: [root] })
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ["file.list", { path: root }],
+      ["file.read", { path: join(root, "a.txt") }],
+      ["file.grep", { path: root, pattern: "hello" }],
+    ]
+    for (const [op, params] of calls) {
+      const res = await disabled.rpc(op, params)
+      expect(res).toMatchObject({ ok: false, code: "files_read_disabled" })
+      expect(res.message).toContain("sensus cloud scopes --read-files on")
+      expect(res.message).toContain("--allow-cwd")
+    }
+
+    const noView = fileBroker({ scopes: [], readFiles: true, allowedCwd: [root] })
+    expect(await noView.rpc("file.list", {})).toMatchObject({ ok: false, code: "scope_required" })
+
+    const noRoots = fileBroker({ allowedCwd: [] })
+    for (const [op, params] of calls) {
+      const res = await noRoots.rpc(op, params)
+      expect(res).toMatchObject({ ok: false, code: "path_not_allowed" })
+      expect(res.message).toContain("--allow-cwd")
+    }
+  })
+
+  test("reads a bounded line window and clamps offsets/limits/content", async () => {
+    const { root } = fileFixture()
+    const broker = fileBroker({ allowedCwd: [root] })
+    const path = join(root, "alpha.txt")
+
+    const full = await broker.rpc("file.read", { path })
+    expect(full.ok).toBe(true)
+    expect(full.result).toMatchObject({
+      path,
+      offset: 1,
+      limit: 500,
+      content: "alpha\nbeta\ngamma\n",
+      truncated: false,
+      more: false,
+    })
+
+    const window = await broker.rpc("file.read", { path, offset: 2, limit: 2 })
+    expect(window.result).toMatchObject({ path, offset: 2, limit: 2, content: "beta\ngamma", more: true, truncated: false })
+
+    const clamped = await broker.rpc("file.read", { path, offset: 0, limit: 9999 })
+    expect(clamped.result).toMatchObject({ offset: 1, limit: FILE_READ_MAX_LIMIT })
+
+    const beyond = await broker.rpc("file.read", { path, offset: 10, limit: 2 })
+    expect(beyond.result).toMatchObject({ content: "", more: false })
+
+    const missing = await broker.rpc("file.read", { path: join(root, "missing.txt") })
+    expect(missing).toMatchObject({ ok: false, code: "not_found" })
+
+    const dir = await broker.rpc("file.read", { path: root })
+    expect(dir).toMatchObject({ ok: false, code: "invalid_request" })
+
+    const hugeLines = Array.from({ length: 600 }, (_, i) => `${i}:` + "z".repeat(600)).join("\n")
+    const hugePath = join(root, "huge-lines.txt")
+    writeFileSync(hugePath, hugeLines)
+    const clipped = await broker.rpc("file.read", { path: hugePath, limit: 2000 })
+    expect(clipped.result?.["truncated"]).toBe(true)
+    expect(clipped.result?.["more"]).toBe(true)
+    expect(Buffer.byteLength(clipped.result?.["content"] as string, "utf8")).toBeLessThanOrEqual(FILE_READ_MAX_BYTES)
+    expect((clipped.result?.["content"] as string).endsWith("\uFFFD")).toBe(false)
+  })
+
+  test("refuses path traversal, symlink escapes, NULs, invalid params, and relative paths with multiple roots", async () => {
+    const { root, outside } = fileFixture()
+    const other = fileTempRoot()
+    writeFileSync(join(other, "other.txt"), "other\n")
+    const broker = fileBroker({ allowedCwd: [root] })
+
+    const symlinkRead = await broker.rpc("file.read", { path: join(root, "escape.txt") })
+    expect(symlinkRead).toMatchObject({ ok: false, code: "path_not_allowed" })
+    const escapeDir = await broker.rpc("file.list", { path: join(root, "escape-dir") })
+    expect(escapeDir).toMatchObject({ ok: false, code: "path_not_allowed" })
+    const traversal = await broker.rpc("file.read", { path: join(root, "..", basename(outside), "secret.txt") })
+    expect(traversal).toMatchObject({ ok: false, code: "path_not_allowed" })
+    const nul = await broker.rpc("file.read", { path: join(root, "alpha.txt") + "\0" })
+    expect(nul).toMatchObject({ ok: false, code: "invalid_request" })
+
+    const relativeSingle = await broker.rpc("file.read", { path: "alpha.txt" })
+    expect(relativeSingle.ok).toBe(true)
+    expect(relativeSingle.result?.["path"]).toBe("alpha.txt")
+    expect(relativeSingle.result?.["content"]).toBe("alpha\nbeta\ngamma\n")
+    const nestedRelative = await broker.rpc("file.read", { path: "sub/nested.txt" })
+    expect(nestedRelative.ok).toBe(true)
+
+    const twoRoots = fileBroker({ allowedCwd: [root, other] })
+    expect(await twoRoots.rpc("file.read", { path: "alpha.txt" })).toMatchObject({ ok: false, code: "path_not_allowed" })
+    expect((await twoRoots.rpc("file.read", { path: join(other, "other.txt") })).ok).toBe(true)
+
+    const invalidParams: Array<[string, unknown]> = [
+      ["file.read", {}],
+      ["file.read", { path: 42 }],
+      ["file.read", { path: join(root, "alpha.txt"), offset: Number.NaN }],
+      ["file.read", { path: join(root, "alpha.txt"), offset: Number.POSITIVE_INFINITY }],
+      ["file.read", { path: join(root, "alpha.txt"), limit: "2" }],
+      ["file.list", { path: root, depth: Number.NaN }],
+      ["file.list", { path: 7 }],
+      ["file.list", { path: "" }],
+      ["file.grep", { path: root, pattern: "" }],
+      ["file.grep", { path: root, pattern: "x".repeat(201) }],
+      ["file.grep", { path: root, pattern: "[" }],
+      ["file.grep", { path: root, pattern: "x", regex: "false" }],
+      ["file.grep", { path: root, pattern: "x", ignoreCase: 1 }],
+      ["file.grep", { path: root, pattern: "x", limit: Number.NaN }],
+      ["file.grep", { path: root, pattern: "x", maxFiles: Number.POSITIVE_INFINITY }],
+    ]
+    for (const [op, params] of invalidParams) {
+      expect(await broker.rpc(op, params)).toMatchObject({ ok: false, code: "invalid_request" })
+    }
+    expect(await broker.rpc("file.read", "not-an-object")).toMatchObject({ ok: false, code: "invalid_request" })
+  })
+
+  test("lists roots, walks depth without following symlinks, sorts, and enforces caps", async () => {
+    const { root, outside } = fileFixture()
+    const broker = fileBroker({ allowedCwd: [root] })
+
+    const roots = await broker.rpc("file.list", {})
+    expect(roots.ok).toBe(true)
+    expect(roots.result).toEqual({
+      entries: [{ path: root, name: basename(root), type: "dir" }],
+      truncated: false,
+    })
+
+    const shallow = await broker.rpc("file.list", { path: root })
+    const entries = shallow.result?.["entries"] as Array<Record<string, unknown>>
+    expect(shallow.result?.["truncated"]).toBe(false)
+    const names = entries.map((entry) => entry["name"])
+    expect(names).toEqual([...names].sort((a, b) => ((a as string) < (b as string) ? -1 : (a as string) > (b as string) ? 1 : 0)))
+    const symlink = entries.find((entry) => entry["name"] === "escape.txt")
+    expect(symlink).toMatchObject({ path: join(root, "escape.txt"), type: "symlink" })
+    expect(Object.hasOwn(symlink ?? {}, "size")).toBe(false)
+    const file = entries.find((entry) => entry["name"] === "alpha.txt")
+    expect(file).toMatchObject({ path: join(root, "alpha.txt"), type: "file", size: 17 })
+    expect(entries.some((entry) => entry["name"] === "sub" && entry["type"] === "dir")).toBe(true)
+
+    const deep = await broker.rpc("file.list", { path: root, depth: 3 })
+    const deepEntries = deep.result?.["entries"] as Array<Record<string, unknown>>
+    expect(deepEntries.some((entry) => entry["path"] === join(root, "sub", "nested.txt") && entry["type"] === "file")).toBe(true)
+    expect(JSON.stringify(deepEntries)).not.toContain(outside)
+    expect(deepEntries.some((entry) => entry["path"] === join(root, "escape-dir"))).toBe(true)
+    expect(deepEntries.some((entry) => entry["type"] === "symlink" && entry["path"] === join(root, "inside-link.txt"))).toBe(true)
+
+    mkdirSync(join(root, "d1", "d2", "d3", "d4"), { recursive: true })
+    writeFileSync(join(root, "d1", "d2", "d3", "d4", "deep.txt"), "deep\n")
+    const depthBound = await broker.rpc("file.list", { path: root, depth: 99 })
+    const boundedEntries = depthBound.result?.["entries"] as Array<Record<string, unknown>>
+    expect(boundedEntries.some((entry) => entry["path"] === join(root, "d1", "d2", "d3", "d4"))).toBe(false)
+    expect(boundedEntries.some((entry) => entry["path"] === join(root, "d1", "d2", "d3"))).toBe(true)
+
+    const notDir = await broker.rpc("file.list", { path: join(root, "alpha.txt") })
+    expect(notDir).toMatchObject({ ok: false, code: "invalid_request" })
+
+    const crowded = fileTempRoot()
+    for (let i = 0; i < FILE_LIST_MAX_ENTRIES + 5; i++) {
+      writeFileSync(join(crowded, `f-${String(i).padStart(4, "0")}.txt`), "")
+    }
+    const capped = await fileBroker({ allowedCwd: [crowded] }).rpc("file.list", { path: crowded })
+    expect((capped.result?.["entries"] as unknown[]).length).toBe(FILE_LIST_MAX_ENTRIES)
+    expect(capped.result?.["truncated"]).toBe(true)
+  })
+
+  test("greps literal and regex, honors ignoreCase, skips .git/node_modules/binary/large/symlinks, and caps results", async () => {
+    const { root } = fileFixture()
+    const broker = fileBroker({ allowedCwd: [root] })
+
+    // The fixture's only plain-text alphas are alpha.txt (1) and sub/nested.txt (Alpha, not case-sensitive).
+    const literal = await broker.rpc("file.grep", { path: root, pattern: "alpha", regex: false })
+    expect(literal.ok).toBe(true)
+    expect(literal.result?.["matches"]).toEqual([{ path: join(root, "alpha.txt"), line: 1, text: "alpha" }])
+    expect(literal.result?.["scannedFiles"]).toBe(2)
+    expect(literal.result?.["truncated"]).toBe(false)
+
+    const insensitive = await broker.rpc("file.grep", { path: root, pattern: "alpha", regex: false, ignoreCase: true })
+    expect(insensitive.result?.["matches"]).toEqual([
+      { path: join(root, "alpha.txt"), line: 1, text: "alpha" },
+      { path: join(root, "sub", "nested.txt"), line: 2, text: "Alpha here" },
+    ])
+
+    const regex = await broker.rpc("file.grep", { path: root, pattern: "nested\\s+line" })
+    expect(regex.result?.["matches"]).toEqual([{ path: join(root, "sub", "nested.txt"), line: 1, text: "nested line" }])
+    const regexInsensitive = await broker.rpc("file.grep", { path: join(root, "sub", "nested.txt"), pattern: "^alpha" , ignoreCase: true })
+    expect(regexInsensitive.result?.["matches"]).toEqual([{ path: join(root, "sub", "nested.txt"), line: 2, text: "Alpha here" }])
+
+    // Skipped buckets never match.
+    const skipped = await broker.rpc("file.grep", { path: root, pattern: "ALPHA", regex: false })
+    expect(skipped.result?.["matches"]).toEqual([])
+    const gitOnly = await broker.rpc("file.grep", { path: root, pattern: "ALPHA_GIT", regex: false })
+    expect(gitOnly.result?.["matches"]).toEqual([])
+    const modulesOnly = await broker.rpc("file.grep", { path: root, pattern: "ALPHA_NODE_MODULES", regex: false })
+    expect(modulesOnly.result?.["matches"]).toEqual([])
+
+    const escaped = await broker.rpc("file.grep", { path: join(root, "escape.txt"), pattern: "TOP" })
+    expect(escaped).toMatchObject({ ok: false, code: "path_not_allowed" })
+
+    const longLine = join(root, "long.txt")
+    writeFileSync(longLine, "clip " + "x".repeat(500) + "\n")
+    const clipped = await broker.rpc("file.grep", { path: longLine, pattern: "clip", regex: false })
+    const clippedMatch = (clipped.result?.["matches"] as Array<Record<string, unknown>>)[0]
+    expect(clippedMatch?.["text"]).toHaveLength(FILE_GREP_MAX_LINE_CHARS)
+
+    const many = join(root, "many.txt")
+    writeFileSync(many, Array.from({ length: 5 }, (_, i) => `hit ${i}`).join("\n"))
+    const limited = await broker.rpc("file.grep", { path: many, pattern: "hit" })
+    expect((limited.result?.["matches"] as unknown[]).length).toBe(FILE_GREP_DEFAULT_LIMIT < 5 ? FILE_GREP_DEFAULT_LIMIT : 5)
+    const capped = await broker.rpc("file.grep", { path: many, pattern: "hit", limit: 2 })
+    expect((capped.result?.["matches"] as unknown[]).length).toBe(2)
+    expect(capped.result?.["truncated"]).toBe(true)
+
+    const multi = fileTempRoot()
+    for (let i = 0; i < 4; i++) writeFileSync(join(multi, `f${i}.txt`), "hit\n")
+    const maxFiles = await fileBroker({ allowedCwd: [multi] }).rpc("file.grep", { path: multi, pattern: "hit", maxFiles: 2 })
+    expect(maxFiles.result?.["scannedFiles"]).toBe(2)
+    expect(maxFiles.result?.["truncated"]).toBe(true)
+
+    const total = fileTempRoot()
+    for (let i = 0; i < 12; i++) {
+      writeFileSync(join(total, `t${String(i).padStart(2, "0")}.txt`), "hit\n" + "q".repeat(900_000))
+    }
+    const totalCapped = await fileBroker({ allowedCwd: [total] }).rpc("file.grep", { path: total, pattern: "hit" })
+    expect(totalCapped.result?.["truncated"]).toBe(true)
+    const totalScanned = totalCapped.result?.["scannedFiles"] as number
+    // Nine full files plus a partial tenth reach the 8 MiB scan cap.
+    expect(totalScanned).toBe(10)
+    expect((totalCapped.result?.["matches"] as unknown[]).length).toBe(totalScanned)
+    expect(totalScanned * 900_004).toBeGreaterThan(FILE_GREP_MAX_TOTAL_BYTES)
+    expect((totalScanned - 1) * 900_004).toBeLessThan(FILE_GREP_MAX_TOTAL_BYTES)
+  })
+
+  test("caps grep traversal entries and depth independently of maxFiles", async () => {
+    const wide = fileTempRoot()
+    // Directories alone do not count toward maxFiles, so only the traversal cap stops this.
+    for (let i = 0; i < FILE_GREP_MAX_WALK_ENTRIES + 5; i++) {
+      mkdirSync(join(wide, `d-${String(i).padStart(5, "0")}`))
+    }
+    const wideResult = await fileBroker({ allowedCwd: [wide] }).rpc("file.grep", {
+      path: wide,
+      pattern: "hit",
+      maxFiles: 500,
+    })
+    expect(wideResult.ok).toBe(true)
+    expect(wideResult.result?.["matches"]).toEqual([])
+    expect(wideResult.result?.["truncated"]).toBe(true)
+
+    const deep = fileTempRoot()
+    let cursor = deep
+    for (let i = 0; i < FILE_GREP_MAX_DEPTH + 4; i++) {
+      cursor = join(cursor, `d${i}`)
+    }
+    mkdirSync(cursor, { recursive: true })
+    writeFileSync(join(cursor, "needle.txt"), "needle\n")
+    const deepResult = await fileBroker({ allowedCwd: [deep] }).rpc("file.grep", {
+      path: deep,
+      pattern: "needle",
+    })
+    expect(deepResult.ok).toBe(true)
+    expect(deepResult.result?.["matches"]).toEqual([])
+    expect(deepResult.result?.["truncated"]).toBe(true)
+  })
+
+  test("rejects catastrophic regex patterns fast and bounds regex line input", async () => {
+    const root = fileTempRoot()
+    const line = "a".repeat(5000) + "b\n"
+    writeFileSync(join(root, "aaaa.txt"), line)
+    const broker = fileBroker({ allowedCwd: [root] })
+
+    const started = performance.now()
+    const nested = await broker.rpc("file.grep", { path: root, pattern: "(a+)+b" })
+    const nestedElapsed = performance.now() - started
+    expect(nested).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(nested.message).toContain("nested repetition")
+    expect(nestedElapsed).toBeLessThan(250)
+
+    const ambiguous = await broker.rpc("file.grep", { path: root, pattern: "(a|aa)+b" })
+    expect(ambiguous).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(ambiguous.message).toContain("ambiguous alternation")
+
+    // Normal alternation and regex still work.
+    writeFileSync(join(root, "normal.txt"), "alpha gamma\n")
+    const normal = await broker.rpc("file.grep", { path: join(root, "normal.txt"), pattern: "(alpha|beta)\\s+gamma" })
+    expect(normal.ok).toBe(true)
+    expect((normal.result?.["matches"] as unknown[]).length).toBe(1)
+
+    const longLine = join(root, "long-regex.txt")
+    writeFileSync(longLine, "x".repeat(FILE_GREP_REGEX_MAX_LINE_CHARS + 50) + "TAIL\n")
+    const tailRegex = await broker.rpc("file.grep", { path: longLine, pattern: "TAIL" })
+    expect(tailRegex.ok).toBe(true)
+    expect(tailRegex.result?.["matches"]).toEqual([])
+    expect(tailRegex.result?.["truncated"]).toBe(true)
+    const prefixRegex = await broker.rpc("file.grep", { path: longLine, pattern: "^x+$" })
+    expect((prefixRegex.result?.["matches"] as unknown[]).length).toBe(1)
+    const tailLiteral = await broker.rpc("file.grep", { path: longLine, pattern: "TAIL", regex: false })
+    expect((tailLiteral.result?.["matches"] as unknown[]).length).toBe(1)
+  }, 3000)
+
+  test("refuses non-regular files without opening or blocking", async () => {
+    const { root } = fileFixture()
+    const broker = fileBroker({ allowedCwd: [root] })
+    const directory = await broker.rpc("file.read", { path: root })
+    expect(directory).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(directory.message).toContain("directory")
+
+    const fifo = join(root, "named-pipe")
+    const made = Bun.spawnSync(["mkfifo", fifo])
+    expect(made.exitCode).toBe(0)
+    const read = await broker.rpc("file.read", { path: fifo })
+    expect(read).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(read.message).toContain("not a regular file")
+    const grep = await broker.rpc("file.grep", { path: fifo, pattern: "x" })
+    expect(grep).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(grep.message).toContain("regular file or directory")
+    const list = await broker.rpc("file.list", { path: fifo })
+    expect(list).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(list.message).toContain("not a directory")
+  }, 3000)
+
+  test("bounds file.read scan work on very large files", async () => {
+    const root = fileTempRoot()
+    const path = join(root, "large-lines.txt")
+    const row = "x".repeat(99) + "\n"
+    const count = Math.ceil((FILE_READ_MAX_SCAN_BYTES + 256 * 1024) / row.length)
+    writeFileSync(path, row.repeat(count))
+    const res = await fileBroker({ allowedCwd: [root] }).rpc("file.read", {
+      path,
+      offset: count + 10,
+      limit: 5,
+    })
+    expect(res.ok).toBe(true)
+    expect(res.result?.["content"]).toBe("")
+    expect(res.result?.["more"]).toBe(true)
+    expect(res.result?.["note"]).toContain("beyond what sensus scans")
+  }, 3000)
 })
 
 describe("cloud tunnel duplicate connections", () => {

@@ -357,6 +357,14 @@ export class CloudTunnel {
         if (this.opts.policy.updateDaemon === true && hasScope(this.opts.policy.scopes, "control")) {
           features.push("daemon.update")
         }
+        // Read-only file ops need the opt-in, at least one allowed root, and view.
+        if (
+          this.opts.policy.readFiles === true &&
+          this.opts.policy.allowedCwd.length > 0 &&
+          hasScope(this.opts.policy.scopes, "view")
+        ) {
+          features.push("files.read")
+        }
         this.send(
           {
             t: "hello",

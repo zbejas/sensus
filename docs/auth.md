@@ -18,15 +18,15 @@ alone cannot authenticate.
 | File | Purpose |
 |---|---|
 | `src/auth/identity.ts` | Ed25519 keypair generation/storage, fingerprint, challenge signing/verification |
-| `src/auth/policy.ts` | Policy schema, default `view`, scope normalization, cwd allowlist, atomic write |
+| `src/auth/policy.ts` | Policy schema, default `view`, scope normalization, cwd/file allowlist, `readFiles` opt-in, atomic write |
 | `src/auth/scopes.ts` | Canonical scope tags and implied-`view` rules |
 | `src/auth/paths.ts` | `<config>/auth` paths, owner-only JSON writes, root helpers |
 | `src/daemon/cloud/cli.ts` | `sensus cloud pair/status/doctor/enable/disable/unpair` |
 | `src/daemon/cloud/pairing.ts` | Pairing exchange, whoami preflight, approval polling |
 | `src/daemon/cloud/tunnel.ts` | Outbound WSS, challenge signature, heartbeat, reconnect |
 | `src/daemon/cloud/probe.ts` | HTTPS probe of `/api/connector` when a WS upgrade fails (HTTP status/content type) |
-| `src/daemon/cloud/broker.ts` | Typed broker: op allowlist, trust stripping, run lifecycle, bounded transcript/memory ops |
-| `src/daemon/cloud/ops.ts` | `TUNNEL_OPS` op → scope (+ `deleteTranscripts` policy gate) table consulted before the switch |
+| `src/daemon/cloud/broker.ts` | Typed broker: op allowlist, trust stripping, run lifecycle, bounded transcript/memory/file ops |
+| `src/daemon/cloud/ops.ts` | `TUNNEL_OPS` op → scope (+ `deleteTranscripts`/`updateDaemon`/`readFiles` policy gates) table consulted before the switch |
 | `src/daemon/cloud/discovery.ts` / `daemonClient.ts` | Local daemon token/port discovery + one local WS per cloud stream |
 | `src/daemon/cloud/client.ts` | Daemon-owned lifecycle: start/stop/reload, lifetime pin |
 | `src/daemon/cloud/reconcile.ts` | Repairs a missing user or root system service for an existing pairing (update/daemon/TUI boot; never starts a second daemon) |
@@ -44,7 +44,7 @@ alone cannot authenticate.
 sensus cloud pair --cloud https://cloud.example [--code ABCD-EFGH] \
   [--allow view,chat,control,orchestrator] [--allow-root] [--no-wait] \
   [--no-service] [--no-linger] [--root|--user]
-sensus cloud scopes [--allow view,chat,control,orchestrator] [--delete-transcripts on|off] [--allow-root] [--json]
+sensus cloud scopes [--allow view,chat,control,orchestrator] [--delete-transcripts on|off] [--update on|off] [--read-files on|off] [--allow-cwd <paths>] [--allow-root] [--json]
 sensus cloud status [--json]
 sensus cloud doctor [--json]
 sensus cloud disable | enable | unpair
@@ -83,6 +83,14 @@ sensus cloud disable | enable | unpair
   "Cloud reads" below. Turning it on prints an explicit warning: deleted transcripts are
   removed **permanently with no trash** and disappear from session search. The policy write
   keeps the existing uid/root protections (`--allow-root`, otherwise refused as root).
+- `--read-files on|off` sets the host-local opt-in for the read-only file ops
+  (`file.list`, `file.read`, `file.grep`). It is off by default and no pairing preset turns
+  it on. Turning it on warns that the cloud can list, read, and search files under the
+  allowed roots. `--allow-cwd` takes comma-separated absolute directories and replaces the
+  list (`--allow-cwd ""` clears it); relative paths are rejected. The same roots bound both
+  `terminal.open`'s cwd and the file ops, and are normalized (symlinks resolved when they
+  exist) on write through `normalizePolicy`/`normalizeExistingPath`. With `--read-files on`
+  but no roots, the ops remain unavailable (`path_not_allowed`).
 - `status` reports the pinned origin, instance, fingerprint, scopes, Unix user/root,
   and the live tunnel state. It never prints the device token or private key. The
   JSON includes the CLI's `home`/`runtimeDir` and a `daemon` object with the
@@ -179,9 +187,16 @@ A pairing as root defaults to the root-owned system unit
   "startDaemon": false,
   "allowedCwd": [],
   "maxStreams": 8,
-  "deleteTranscripts": false
+  "deleteTranscripts": false,
+  "updateDaemon": false,
+  "readFiles": false
 }
 ```
+
+`allowedCwd` is both the `terminal.open` cwd allowlist and the roots for the read-only file
+ops; empty means neither is allowed. `readFiles` defaults to `false` and is an explicit
+host-local opt-in; the file ops are also refused with `files_read_disabled` while it is
+off.
 
 `<config>/cloud/connection.json` (`0600`):
 
@@ -237,7 +252,7 @@ always means a second daemon is running for the same config home; stop the dupli
 
 | Scope | Grants |
 |---|---|
-| `view` | Terminal list/attach as observer/detach; chat list/attach; daemon info/health; bounded transcript list/read/export/context; memory list/read |
+| `view` | Terminal list/attach as observer/detach; chat list/attach; daemon info/health; bounded transcript list/read/export/context; memory list/read; bounded file list/read/grep (only with the `readFiles` opt-in) |
 | `chat` | Create chats, send, abort, compact, retry, answer `ask_user`, commit plans, answer approvals |
 | `control` | Terminal controller: open/input/resize/facts/detach. No `terminal.kill` from the cloud. Also memory writes and (with `deleteTranscripts`) transcript deletion |
 | `orchestrator` | Headless runs: dedicated shell + chat, prompt, prompt answers, cleanup |
@@ -259,13 +274,37 @@ RPC case without a table row cannot widen the surface. `BLOCKED_OPS` (`terminal.
 `chat.setApproval`, trust mutations, `chat.revert`, `chat.setMcp`, `sudo.answer`) stays
 first and is never allowed whatever the scopes.
 
-### Cloud reads: transcripts, memory, and chat images
+### Cloud reads: transcripts, memory, chat images, and files
 
 `hello.features` advertises `transcript.read`, `memory.read`, `memory.write`, `chat.tasks`,
 and `chat.images` always (the embedded broker validates and forwards images and background
 task controls); `transcript.delete` is advertised only when `deleteTranscripts` is true.
-The ops are bounded in-process reads and narrow chat controls of the same data the TUI uses;
-none of them proxies arbitrary REST.
+`files.read` is advertised only when `readFiles` is true, `allowedCwd` has at least one
+root, and the policy grants `view` (implied by the default policy). The ops are bounded
+in-process reads and narrow chat controls of the same data the TUI uses; none of them
+proxies arbitrary REST.
+
+Read-only file inspection is opt-in twice: `readFiles` must be on and every path must
+resolve (symlinks included) inside one of the `allowedCwd` roots. Turning it on with
+`sensus cloud scopes --read-files on` prints a warning that the cloud can list, read, and
+search files under those roots; set them with `--allow-cwd`. Without roots every file op
+fails with `path_not_allowed`. A leading `~` expands to the daemon user's home; relative
+paths resolve against the single allowed root when exactly one root is configured and are
+otherwise rejected. NULs, traversal and symlink escapes, and non-regular files
+(FIFO/device/socket) are refused; `file.read` refuses directories. Error codes are
+`invalid_request`, `path_not_allowed`, `not_found`, `read_failed`, plus
+`files_read_disabled` when the opt-in is off. All file content is returned as plain data
+and never executed or evaluated by the host.
+
+File work is hard-bounded too: `file.read` reads files up to 1 MiB whole and streams larger
+files in 256 KiB chunks, stopping once requested lines reach a 1 MiB retained budget and
+scanning at most 8 MiB total (an unreachable range returns `more: true` with a `note`).
+`file.grep` walks
+at most 2000 entries and 32 directory levels (returning `truncated: true` when either cap
+hits), and regex mode rejects nested repetition such as `(a+)+` and ambiguous alternation
+under repetition such as `(a|aa)+` with `invalid_request`; regex matches only see the first
+4096 characters of each line (a longer line marks the result `truncated`). Literal searches
+and the line clip still run over the bounded file/scan caps.
 
 `chat.send` may carry `images: [{ name, mediaType, data }]` with base64 data. The broker
 accepts PNG/JPEG/WebP/GIF only, at most 2 images, 1.25 MiB each and 2.5 MiB total raw. It
@@ -294,6 +333,9 @@ mismatches, invalid ids, and extra fields are `invalid_request`/blocked with typ
 | `memory.list` | `view` | `{ targets }` usage for MEMORY/HOST/JOURNAL |
 | `memory.read` | `view` | `{ target, content, entries, usage }`; content capped at 64 KiB (`truncated`), entries at 200 |
 | `memory.write` | `control` | The store's result verbatim; required fields match `POST /v1/memory/:target`; content over 64 KiB is `invalid_request`; a committed write emits one `memory-write` audit event |
+| `file.list` | `view` + `readFiles` | `{ entries, truncated }`; omitted `path` lists the allowed roots as directory entries; `depth` 1–3 (default 1), symlinks listed as `symlink` and never followed, sorted, capped at 500 entries |
+| `file.read` | `view` + `readFiles` | `{ path, offset, limit, content, truncated, more, note? }`; `offset` 1-based (default 1), `limit` 1–2000 (default 500); content capped at 256 KiB UTF-8; files up to 1 MiB read whole, larger files scan at most 8 MiB and stop at a 1 MiB retained-line budget; refuses non-regular files |
+| `file.grep` | `view` + `readFiles` | `{ matches, scannedFiles, truncated }`; `pattern` 1–200 chars, `regex` (default true; invalid or unsafe nested/ambiguous repetition -> `invalid_request`) or literal when `regex:false`, `ignoreCase`; `limit` default 100 max 200 matches, `maxFiles` default 200 max 500; walks at most 2000 entries and 32 levels, regex matches at most 4096 chars per line (longer lines mark `truncated`); skips `.git`/`node_modules`, files over 1 MiB and binary files (NUL in first 8 KiB), scans at most 8 MiB total, clips line text to 300 chars |
 
 A transcript id is `<instance>/<base>` split on the first `/`; both segments must be a safe
 single path component. Traversal (`../x`, `a/b/c`) is `not_found`. A store-domain refusal
@@ -311,7 +353,7 @@ never fails the tunnel.
 The response is `{ version: 1, profile: { id, name, updatedAt, scopes, deniedFeatures,
 chatApproval, conductorApprovals, maxStreams } | null, serverTime }`. `deniedFeatures` is
 parsed strictly against the known set (`transcript.read`, `transcript.delete`,
-`memory.read`, `memory.write`, `daemon.update`, `chat.tasks`); an unknown feature
+`memory.read`, `memory.write`, `files.read`, `daemon.update`, `chat.tasks`); an unknown feature
 invalidates the pull rather than silently widening. The host caches by
 `profile.updatedAt` and exposes the profile through `/v1/cloud/status` and
 `sensus cloud status`. It intersects the profile's scopes with the local policy and clamps

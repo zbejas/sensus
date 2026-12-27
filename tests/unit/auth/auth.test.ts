@@ -92,6 +92,14 @@ describe("host policy", () => {
     expect(normalizePolicy({ version: 1, scopes: ["view"], updateDaemon: "yes" })?.updateDaemon).toBe(false);
   });
 
+  test("readFiles defaults off and only an explicit true opts in", () => {
+    expect(defaultPolicy().readFiles).toBe(false);
+    expect(normalizePolicy({ version: 1, scopes: ["view"] })?.readFiles).toBe(false);
+    expect(normalizePolicy({ version: 1, scopes: ["view"], readFiles: true })?.readFiles).toBe(true);
+    expect(normalizePolicy({ version: 1, scopes: ["view"], readFiles: 1 })?.readFiles).toBe(false);
+    expect(normalizePolicy({ version: 1, scopes: ["view"], readFiles: "yes" })?.readFiles).toBe(false);
+  });
+
   test("write/read round-trip is 0600 and preserves the allowlist", () => {
     const home = tempHome();
     const policy: AuthPolicy = { ...defaultPolicy(), scopes: ["view", "control"], allowedCwd: [home] };

@@ -45,6 +45,12 @@ export interface AuthPolicy {
    * daemon, ending live shells, chats, and running turns.
    */
   updateDaemon: boolean
+  /**
+   * Allow the read-only `host.inventory` op over the cloud tunnel. Off by
+   * default: the cloud can read a bounded host inventory (served hostnames,
+   * interfaces/DNS, listening ports, firewall openings, containers/images).
+   */
+  inventory: boolean
 }
 
 export function defaultPolicy(): AuthPolicy {
@@ -57,6 +63,7 @@ export function defaultPolicy(): AuthPolicy {
     deleteTranscripts: false,
     readFiles: false,
     updateDaemon: false,
+    inventory: false,
   }
 }
 
@@ -97,6 +104,7 @@ export function normalizePolicy(value: unknown): AuthPolicy | null {
     deleteTranscripts: value["deleteTranscripts"] === true,
     readFiles: value["readFiles"] === true,
     updateDaemon: value["updateDaemon"] === true,
+    inventory: value["inventory"] === true,
   }
 }
 

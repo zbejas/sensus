@@ -23,6 +23,25 @@ sent a message in therefore leaves no file and no `(empty session)` row in `/ses
 header-only transcript left by an older version (a transcript with zero user/assistant
 records is skipped, and the index hides zero-message rows at query time).
 
+## Transcript secret hygiene
+
+`SessionFile.write` (`src/session/store.ts`) routes every event through
+`redactSessionEvent` (`src/session/redact.ts`) before `JSON.stringify`. Text fields
+(`content`, `thinking`, `command`, `paramsSummary`, `output`, `result`, `diff(s)`, `patch`,
+`checkpoint(s)`, `text`, `summary`, `path`, `message`, `error`, `query`, `endpoint`,
+`model`, `cwd`, `reason`, `title`, `stdout`/`stderr`, and unknown non-structural string
+fields) are scanned by the shared `src/core/redact.ts` redactor. `tool_call.arguments` is
+parsed as JSON, redacted recursively through `redactValue`, and re-stringified only when a
+value changed, so persisted arguments stay valid JSON (legacy non-JSON arguments fall back
+to text redaction). Results, outputs, diffs and checkpoints are redacted as text.
+
+Structural fields are copied verbatim and never rewritten: `type`, `ts`, `callId` and all
+`*Id`/`id(s)` fields, `usage`, `exitCode`, `aborted`, `keep`, `note`/revert metadata, and
+image attachment metadata (`images`). Unknown fields are preserved (recursively redacted
+when non-structural). The redactor is heuristic; `sensus scrub` cleans existing JSONL files
+([`operations.md`](operations.md)), while transcript metadata sidecars (titles/tags) and
+`assets/` are not part of the scrub target set.
+
 ## Metadata sidecar
 
 Transcripts are append-only, so a human **title** and **tags** live beside them in a small

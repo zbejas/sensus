@@ -80,7 +80,8 @@ projected by the **same** `toEventV1` the durable log uses, then offered to the
 }
 ```
 
-The writer mirrors `JsonlEventSink` and is **bounded by construction**:
+The writer mirrors `JsonlEventSink` and is **bounded by construction** (and embeds the
+already-redacted `EventV1` produced by `toEventV1`; [`events.md`](events.md)):
 
 - `emit` is fire-and-forget and never throws; the line goes into a bounded
   in-memory queue (`TRIGGER_QUEUE_MAX`, default 1000, **drop-oldest**) and is

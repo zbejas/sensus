@@ -563,6 +563,10 @@ export function dispatchSlash(cmd: SlashCommand, host: SlashHost): void {
         host.deps.toast("nothing to undo", "info", 3000)
         return
       }
+      if (entry.beforeRedacted === true || entry.pathRedacted === true) {
+        host.deps.toast("cannot undo: the saved snapshot was redacted; refusing to write placeholders back", "error", 5000)
+        return
+      }
       try {
         if (entry.before === null || entry.before === undefined) {
           unlinkSync(entry.path)

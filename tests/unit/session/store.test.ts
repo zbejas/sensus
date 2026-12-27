@@ -37,6 +37,104 @@ describe("session store", () => {
     }
   })
 
+  test("secret fixtures never reach the written session JSONL; arguments stay valid JSON and structural fields survive", () => {
+    const root = sandbox()
+    try {
+      const path = sessionFilePath(root, "inst-redact", 1, 0)
+      const sf = SessionFile.create(path, { endpoint: "main", model: "gpt-5" })
+      sf.append({ ts: 1, type: "user_message", content: "deploy with token=abc123 here" })
+      sf.append({
+        ts: 2,
+        type: "assistant_message",
+        content: "ok Bearer topsecret-xyz",
+        thinking: "password: hunter2",
+        model: "gpt-5",
+        usage: { promptTokens: 5, completionTokens: 7, totalTokens: 12 },
+        aborted: false,
+      })
+      const rawArgs = JSON.stringify({ command: "curl -H 'Authorization: Bearer abc.def-123' https://alice:pass@example.com", api_key: "sk-abcdefghijklmnop" })
+      sf.append({
+        ts: 3,
+        type: "tool_call",
+        callId: "call_123",
+        name: "shell_background",
+        paramsSummary: "token=secret123",
+        status: "done",
+        output: "ghp_abcdefghijklmnopqrstuvwxyz1234",
+        exitCode: 0,
+        arguments: rawArgs,
+        result: "-----BEGIN OPENSSH PRIVATE KEY-----\nMIIEow\n-----END OPENSSH PRIVATE KEY-----",
+      })
+      sf.append({ ts: 4, type: "compaction", checkpoint: "summary with sk-abcdefghijklmnop", model: "gpt-5" })
+      sf.append({ ts: 5, type: "revert", keep: 2 })
+      const hiddenId = "AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+      sf.append({
+        ts: 6,
+        type: "future_event",
+        token: "unknown-session-secret",
+        ids: [hiddenId],
+        target: "token=targetsecret123",
+        name: "Bearer namesecret-xyz",
+        action: "sk-abcdefghijklmnop",
+      } as unknown as Parameters<SessionFile["append"]>[0])
+
+      const raw = readFileSync(path, "utf8")
+      for (const secret of [
+        "abc123",
+        "topsecret-xyz",
+        "hunter2",
+        "abc.def-123",
+        "pass@example.com",
+        "sk-abcdefghijklmnop",
+        "secret123",
+        "ghp_abcdefghijklmnopqrstuvwxyz1234",
+        "MIIEow",
+        "unknown-session-secret",
+        "targetsecret123",
+        "namesecret-xyz",
+      ]) {
+        expect(raw).not.toContain(secret)
+      }
+      const lines = raw.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>)
+      const sessionStart = lines[0] as { type: string; ts: number }
+      expect(sessionStart.type).toBe("session_start")
+      expect(typeof sessionStart.ts).toBe("number")
+      const assistant = lines[2] as { type: string; usage: unknown; aborted: unknown }
+      expect(assistant.type).toBe("assistant_message")
+      expect(assistant.usage).toEqual({ promptTokens: 5, completionTokens: 7, totalTokens: 12 })
+      expect(assistant.aborted).toBe(false)
+      const tool = lines[3] as Record<string, unknown>
+      expect(tool["callId"]).toBe("call_123")
+      expect(tool["exitCode"]).toBe(0)
+      expect(typeof tool["arguments"]).toBe("string")
+      const args = JSON.parse(tool["arguments"] as string) as Record<string, unknown>
+      expect(args["command"]).toContain("[redacted]")
+      expect(args["api_key"]).toBe("[redacted]")
+      const compaction = lines[4] as { checkpoint: string }
+      expect(compaction.checkpoint).toContain("[redacted]")
+      const revert = lines[5] as { keep: number; type: string }
+      expect(revert.type).toBe("revert")
+      expect(revert.keep).toBe(2)
+      const future = lines[6] as Record<string, unknown>
+      expect(future["token"]).toBe("[redacted]")
+      expect(future["ids"]).toEqual([hiddenId])
+      expect(future["target"]).toBe("token=[redacted]")
+      expect(future["name"]).toBe("[redacted]")
+      expect(future["action"]).toBe("[redacted]")
+
+      const loaded = loadSessionFile(path)
+      expect(loaded.warnings).toEqual([])
+      expect(loaded.messages[0]?.content).toBe("deploy with token=[redacted] here")
+      expect(loaded.messages[1]?.thinking).toBe("password: [redacted]")
+      expect(loaded.messages[1]?.usage).toEqual({ promptTokens: 5, completionTokens: 7, totalTokens: 12 })
+      expect(loaded.toolCalls[0]?.callId).toBe("call_123")
+      expect(loaded.toolCalls[0]?.arguments).toBe(String(tool["arguments"]))
+      expect(loaded.checkpoint).toContain("[redacted]")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("append + load round-trip: header + events persist, reopen resumes, compaction tracks its checkpoint", () => {
     const root = sandbox()
     try {

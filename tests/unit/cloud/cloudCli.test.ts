@@ -952,6 +952,81 @@ describe("sensus cloud pair", () => {
     expect(bad.err.join("\n")).toContain("on` or `off")
   })
 
+  test("scopes --inventory toggles the host-inventory opt-in, warns, and shows status", async () => {
+    const home = tempHome()
+    const { io } = capture()
+    const { fetchImpl } = fakeFetch()
+    await runCloud(
+      ["pair", "--cloud", "https://cloud.example", "--code", "ABCD-EFGH", "--allow", "view", "--no-wait"],
+      io,
+      { HOME: home, SENSUS_HOME: home, USER: "tester" },
+      baseOpts(home, 1000, { fetchImpl }),
+    )
+
+    const shown = capture()
+    expect(await runCloud(["scopes"], shown.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000))).toBe(0)
+    expect(shown.out.join("\n")).toContain("inventory   off")
+
+    const on = capture()
+    expect(
+      await runCloud(["scopes", "--inventory", "on"], on.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000)),
+    ).toBe(0)
+    const enabled = JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8"))
+    expect(enabled.inventory).toBe(true)
+    expect(enabled.scopes).toEqual(["view"])
+    expect(on.out.join("\n")).toContain("inventory   on")
+    expect(on.err.join("\n")).toContain("host inventory is on")
+    expect(on.err.join("\n")).toContain("hostnames, interfaces, listening ports, firewall openings")
+    expect(on.err.join("\n")).toContain("no raw config, environment, or credentials")
+    expect(enabled.readFiles).toBe(false)
+
+    const after = capture()
+    expect(await runCloud(["scopes"], after.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000))).toBe(0)
+    expect(after.out.join("\n")).toContain("inventory   on")
+
+    const off = capture()
+    expect(
+      await runCloud(["scopes", "--inventory", "off"], off.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000)),
+    ).toBe(0)
+    expect(JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8")).inventory).toBe(false)
+    expect(off.out.join("\n")).toContain("inventory   off")
+
+    const bad = capture()
+    expect(
+      await runCloud(["scopes", "--inventory", "maybe"], bad.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000)),
+    ).toBe(1)
+    expect(bad.err.join("\n")).toContain("on` or `off")
+  })
+
+  test("pair --inventory opts in with the warning and preserves existing flags", async () => {
+    const home = tempHome()
+    const { fetchImpl } = fakeFetch()
+    const paired = capture()
+    expect(
+      await runCloud(
+        ["pair", "--cloud", "https://cloud.example", "--code", "ABCD-EFGH", "--allow", "view", "--inventory", "on", "--no-wait"],
+        paired.io,
+        { HOME: home, SENSUS_HOME: home, USER: "tester" },
+        baseOpts(home, 1000, { fetchImpl }),
+      ),
+    ).toBe(0)
+    const policy = JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8"))
+    expect(policy.inventory).toBe(true)
+    expect(policy.scopes).toEqual(["view"])
+    expect(paired.err.join("\n")).toContain("host inventory is on")
+
+    const bad = capture()
+    expect(
+      await runCloud(
+        ["pair", "--cloud", "https://cloud.example", "--code", "ABCD-EFGH", "--inventory", "maybe", "--no-wait"],
+        bad.io,
+        { HOME: home, SENSUS_HOME: home, USER: "tester" },
+        baseOpts(home, 1000, { fetchImpl }),
+      ),
+    ).toBe(1)
+    expect(bad.err.join("\n")).toContain("on` or `off")
+  })
+
   test("scopes --allow-cwd sets, normalizes, shows, and clears absolute roots", async () => {
     const home = tempHome()
     const rootA = join(home, "work-a")

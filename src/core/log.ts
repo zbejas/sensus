@@ -26,6 +26,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs"
 import { dirname } from "node:path"
 import { errorMessage, isRecord } from "./util.ts"
+import { redactText, redactValue as redactValueShared } from "./redact.ts"
 
 // ---- Level -------------------------------------------------------------------
 
@@ -93,32 +94,33 @@ const TRUNCATED = { $truncated: true } as const
 // ---- Error serialization -----------------------------------------------------
 
 /** Serialize an arbitrary thrown value (Error, AggregateError, string, …). */
-export function serializeError(e: unknown, depth = 0): SerializedError {
+export function serializeError(e: unknown, depth = 0, extra: readonly string[] = []): SerializedError {
   try {
     const capped = depth >= MAX_DEPTH
     if (e instanceof Error) {
-      const out: SerializedError = { type: e.name || "Error", message: redactSubstring(e.message) }
-      if (typeof e.stack === "string") out.stack = redactSubstring(e.stack)
+      const r = { message: redactText(e.message, { extra }) }
+      const out: SerializedError = { type: e.name || "Error", message: r.message }
+      if (typeof e.stack === "string") out.stack = redactText(e.stack, { extra })
       const code = (e as Error & { code?: unknown }).code
       if (typeof code === "string" || typeof code === "number") out.code = code
       if (capped) return out
       if (e instanceof AggregateError) {
         const errs: SerializedError[] = []
-        for (const inner of e.errors) errs.push(serializeError(inner, depth + 1))
+        for (const inner of e.errors) errs.push(serializeError(inner, depth + 1, extra))
         if (errs.length > 0) out.errors = errs
       }
-      if (e.cause !== undefined) out.cause = serializeError(e.cause, depth + 1)
+      if (e.cause !== undefined) out.cause = serializeError(e.cause, depth + 1, extra)
       return out
     }
     if (isRecord(e)) {
-      const out: SerializedError = { type: "Object", message: redactSubstring(safeString(e)) }
+      const out: SerializedError = { type: "Object", message: redactText(safeString(e), { extra }) }
       const code = e["code"]
       if (typeof code === "string" || typeof code === "number") out.code = code
       return out
     }
-    return { type: typeof e, message: redactSubstring(String(e)) }
+    return { type: typeof e, message: redactText(String(e), { extra }) }
   } catch (err) {
-    return { type: "Error", message: errorMessage(err) }
+    return { type: "Error", message: redactText(errorMessage(err), { extra }) }
   }
 }
 
@@ -129,67 +131,6 @@ function safeString(v: unknown): string {
   } catch {
     return String(v)
   }
-}
-
-// ---- Redaction ---------------------------------------------------------------
-
-/** Keys whose VALUE is always replaced, case-insensitively. */
-const SENSITIVE_KEYS = new Set([
-  "authorization",
-  "token",
-  "apikey",
-  "api_key",
-  "secret",
-  "password",
-  "passwd",
-  "cookie",
-])
-
-/** Substrings scanned + scrubbed inside string values. */
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /Bearer\s+[A-Za-z0-9._~+/-]{6,}=*/g,
-  /\b[0-9a-f]{64}\b/g,
-  /sk-[A-Za-z0-9_-]{8,}/g,
-  /ghp_[A-Za-z0-9]{16,}/g,
-]
-
-const REDACTED = "[redacted]"
-
-/** Full redactor: key match, substring scan, then literal secrets. */
-function redactValue(v: unknown, extra: readonly string[], depth = 0): unknown {
-  if (typeof v === "string") return redactString(v, extra)
-  if (v === null || typeof v !== "object") return v
-  if (depth >= MAX_DEPTH) return TRUNCATED
-  if (Array.isArray(v)) return v.map((item) => redactValue(item, extra, depth + 1))
-  if (v instanceof Error) return redactString(String(v.stack ?? v.message), extra)
-  if (v instanceof Date) return v.toISOString()
-  if (isRecord(v)) {
-    const out: Record<string, unknown> = {}
-    for (const [k, val] of Object.entries(v)) {
-      out[k] = SENSITIVE_KEYS.has(k.toLowerCase()) ? REDACTED : redactValue(val, extra, depth + 1)
-    }
-    return out
-  }
-  return v
-}
-
-function applyLiterals(s: string, extra: readonly string[]): string {
-  let out = s
-  for (const lit of extra) {
-    if (lit.length > 0) out = out.split(lit).join(REDACTED)
-  }
-  return out
-}
-
-/** Replace only the matched substring so surrounding text survives. */
-function redactSubstring(s: string): string {
-  let out = s
-  for (const re of SECRET_PATTERNS) out = out.replace(re, REDACTED)
-  return out
-}
-
-function redactString(s: string, extra: readonly string[]): string {
-  return applyLiterals(redactSubstring(s), extra)
 }
 
 // ---- Line serialization ------------------------------------------------------
@@ -224,7 +165,7 @@ function toWire(
   now: () => number,
   extraSecrets: readonly string[],
 ): LogRecord {
-  const wire: LogRecord = { ts: now(), level, severityNumber: severityNumber(level), msg: redactSubstring(msg) }
+  const wire: LogRecord = { ts: now(), level, severityNumber: severityNumber(level), msg: redactText(msg, { extra: extraSecrets }) }
   if (typeof bindings.component === "string" && bindings.component.length > 0) wire.component = bindings.component
   if (typeof bindings.instanceId === "string" && bindings.instanceId.length > 0) wire.instanceId = bindings.instanceId
   const corrId = typeof bindings.corrId === "string" && bindings.corrId.length > 0 ? bindings.corrId : correlationStore.getStore()
@@ -236,8 +177,10 @@ function toWire(
     // the rest of the caller fields under `attributes`.
     const attrs: Record<string, unknown> = { ...fields }
     if (errField !== undefined) delete attrs["err"]
-    if (Object.keys(attrs).length > 0) wire.attributes = redactValue(attrs, extraSecrets) as Record<string, unknown>
-    if (errField !== undefined) wire.err = serializeError(errField)
+    if (Object.keys(attrs).length > 0) {
+      wire.attributes = redactValueShared(attrs, { extra: extraSecrets, maxDepth: MAX_DEPTH }) as Record<string, unknown>
+    }
+    if (errField !== undefined) wire.err = serializeError(errField, 0, extraSecrets)
   }
   return wire
 }

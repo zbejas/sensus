@@ -27,6 +27,7 @@ import type { MemoryTarget } from "./memory/types.ts"
 import { appendFileSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs"
 import { dirname } from "node:path"
 import { eventsPath } from "../config/config/paths.ts"
+import { redactText, redactValue } from "../core/redact.ts"
 import { componentLogger } from "./log.ts"
 
 const log = componentLogger("agent.extensions")
@@ -267,7 +268,8 @@ export class UdsEventSink implements EventSink {
 
   emit(event: SensusEvent): void {
     try {
-      this.queue.push(`${JSON.stringify(event)}\n`)
+      const safe = redactValue(event)
+      this.queue.push(`${JSON.stringify(safe)}\n`)
       if (this.queue.length > this.maxQueue) this.queue.shift()
       this.ensureConnected()
       if (this.connected) this.flush()
@@ -500,6 +502,11 @@ function capField(value: string, max = EVENT_FIELD_MAX): string {
   return value.length > max ? value.slice(0, max) : value
 }
 
+/** Redact first (so a secret spanning the cap is caught), then cap the field. */
+function safeField(value: string, max = EVENT_FIELD_MAX): string {
+  return capField(redactText(value), max)
+}
+
 /**
  * Project a seam event onto the frozen v1 schema. Returns null for a seam event
  * that has no v1 counterpart. Pure and total over the union.
@@ -511,14 +518,14 @@ export function toEventV1(event: SensusEvent, instanceId: string): EventV1 | nul
       return {
         ...base,
         type: "session.started",
-        agent: event.agent,
+        agent: safeField(event.agent),
         approval: event.approval,
-        shell: event.shell,
-        model: event.model,
+        shell: safeField(event.shell),
+        model: safeField(event.model),
         resumed: event.resumed,
       }
     case "session-end":
-      return { ...base, type: "session.ended", reason: capField(event.reason) }
+      return { ...base, type: "session.ended", reason: safeField(event.reason) }
     case "turn-complete":
       // The v1 `turn.completed` schema is frozen at outcome/durationMs/model:
       // the optional abort `reason` rides the raw seam event (UDS sink) and the
@@ -528,27 +535,27 @@ export function toEventV1(event: SensusEvent, instanceId: string): EventV1 | nul
         type: "turn.completed",
         durationMs: Math.max(0, Math.round(event.durationMs)),
         outcome: event.outcome,
-        model: event.model,
+        model: safeField(event.model),
       }
     case "command-ran":
       return {
         ...base,
         type: "tool.executed",
-        tool: event.tool,
-        command: capField(event.command),
+        tool: safeField(event.tool),
+        command: safeField(event.command),
         ok: event.ok,
         ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
         approval: event.approval,
-        agent: event.agent,
-        cwd: event.cwd,
-        shell: event.shell,
+        agent: safeField(event.agent),
+        cwd: event.cwd === null ? null : safeField(event.cwd),
+        shell: safeField(event.shell),
       }
     case "file-change":
       return {
         ...base,
         type: "file.changed",
-        tool: event.tool,
-        path: capField(event.path),
+        tool: safeField(event.tool),
+        path: safeField(event.path),
         action: event.action,
         ok: event.ok,
       }
@@ -557,21 +564,21 @@ export function toEventV1(event: SensusEvent, instanceId: string): EventV1 | nul
         ...base,
         type: "memory.written",
         target: event.target,
-        action: event.action,
+        action: safeField(event.action),
         beforeChars: event.beforeChars,
         afterChars: event.afterChars,
         delta: event.delta,
         ok: event.ok,
       }
     case "skill-use":
-      return { ...base, type: "skill.used", name: capField(event.name), source: event.source }
+      return { ...base, type: "skill.used", name: safeField(event.name), source: safeField(event.source) }
     case "error-raised":
       return {
         ...base,
         type: "error.raised",
-        source: event.source,
-        message: capField(event.message),
-        ...(event.tool !== undefined ? { tool: event.tool } : {}),
+        source: safeField(event.source),
+        message: safeField(event.message),
+        ...(event.tool !== undefined ? { tool: safeField(event.tool) } : {}),
       }
     case "command-approved":
     case "command-denied":
@@ -619,7 +626,8 @@ export class JsonlEventSink implements EventSink {
     try {
       const v1 = toEventV1(event, this.instanceId)
       if (v1 === null) return
-      this.queue.push(`${JSON.stringify(v1)}\n`)
+      const safe = redactValue(v1)
+      this.queue.push(`${JSON.stringify(safe)}\n`)
       if (this.queue.length > this.queueMax) this.queue.shift()
       this.schedule()
     } catch {

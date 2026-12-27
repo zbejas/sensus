@@ -141,8 +141,8 @@ export interface CloudDaemonStatus {
 const USAGE = `sensus cloud — pair this host with a Sensus Cloud panel
 
 Usage:
-  sensus cloud pair --cloud <url> [--code <CODE>] [--allow <scopes>] [--allow-root] [--no-wait] [--no-service] [--no-linger] [--root|--user]
-  sensus cloud scopes [--allow <scopes>] [--delete-transcripts on|off] [--update on|off] [--read-files on|off] [--allow-cwd <paths>] [--allow-root] [--json]
+  sensus cloud pair --cloud <url> [--code <CODE>] [--allow <scopes>] [--inventory on|off] [--allow-root] [--no-wait] [--no-service] [--no-linger] [--root|--user]
+  sensus cloud scopes [--allow <scopes>] [--delete-transcripts on|off] [--update on|off] [--read-files on|off] [--inventory on|off] [--allow-cwd <paths>] [--allow-root] [--json]
   sensus cloud status [--json]
   sensus cloud doctor [--json]
   sensus cloud disable | enable
@@ -178,6 +178,12 @@ Files: --read-files on allows the cloud to list, read, and search files under
 the allowed roots; off by default. --allow-cwd takes comma-separated absolute
 directories (an empty value clears them), which are also the terminal.open cwd
 allowlist.
+Inventory: --inventory on allows the cloud to read a bounded, read-only host
+inventory (served hostnames, interfaces/DNS, listening ports, firewall
+openings, containers/stacks/images); off by default. It uses fixed read-only
+commands without a shell or sudo and never returns raw config, environment, or
+credentials. WARNING: enabling it exposes hostnames, addresses, ports, firewall
+openings, and container/image names to the cloud.
 Root: pairing as root is refused unless --allow-root (or an interactive yes).
 Run as the Unix user whose daemon should be controlled.
 `
@@ -243,7 +249,7 @@ async function askText(question: string): Promise<string> {
 const PAIRING_DEFAULT_SCOPES: Scope[] = ["view", "chat", "control"]
 
 /** The opt-in flags a pairing preset may set; absent means "preserve". */
-type PairingFlagPatch = Partial<Pick<AuthPolicy, "startDaemon" | "deleteTranscripts" | "updateDaemon" | "readFiles">>
+type PairingFlagPatch = Partial<Pick<AuthPolicy, "startDaemon" | "deleteTranscripts" | "updateDaemon" | "readFiles" | "inventory">>
 
 interface ScopeChoice {
   scopes: Scope[]
@@ -817,6 +823,16 @@ function printStatus(
   }
 }
 
+/** Explicit warning when inventory sharing is turned on (scopes or pair). */
+function warnInventory(io: CloudIo): void {
+  io.err(
+    "sensus cloud: warning: host inventory is on: the cloud can read served hostnames, interfaces, listening ports, firewall openings, containers, stacks, and images.",
+  )
+  io.err(
+    "sensus cloud:          Only bounded read-only fixed commands run (no shell, no sudo); no raw config, environment, or credentials are sent.",
+  )
+}
+
 async function scopesCommand(
   io: CloudIo,
   opts: CloudCliOptions,
@@ -838,12 +854,14 @@ async function scopesCommand(
   const deleteRaw = stringFlag(flags.values, "delete-transcripts")
   const updateRaw = stringFlag(flags.values, "update")
   const readFilesRaw = stringFlag(flags.values, "read-files")
+  const inventoryRaw = stringFlag(flags.values, "inventory")
   const allowCwdRaw = stringFlag(flags.values, "allow-cwd")
   if (
     allowRaw === undefined &&
     deleteRaw === undefined &&
     updateRaw === undefined &&
     readFilesRaw === undefined &&
+    inventoryRaw === undefined &&
     allowCwdRaw === undefined
   ) {
     if (flags.values.get("json") === true) {
@@ -853,6 +871,9 @@ async function scopesCommand(
       io.out(`sensus cloud: allowed cwd ${read.policy.allowedCwd.length > 0 ? read.policy.allowedCwd.join(", ") : "(none)"}`)
       io.out(`sensus cloud: start daemon ${read.policy.startDaemon ? "yes" : "no"}`)
       io.out(`sensus cloud: read files  ${read.policy.readFiles ? "on (cloud may list/read/search files under the allowed roots)" : "off"}`)
+      io.out(
+        `sensus cloud: inventory   ${read.policy.inventory ? "on (cloud may read bounded host inventory)" : "off"}`,
+      )
       io.out(
         `sensus cloud: delete transcripts ${read.policy.deleteTranscripts ? "on (permanent, no trash)" : "off"}`,
       )
@@ -903,6 +924,16 @@ async function scopesCommand(
     readFilesEnabled = value === "on"
     next = { ...next, readFiles: readFilesEnabled }
   }
+  let inventoryEnabled: boolean | null = null
+  if (inventoryRaw !== undefined) {
+    const value = inventoryRaw.trim().toLowerCase()
+    if (value !== "on" && value !== "off") {
+      io.err("sensus cloud scopes: --inventory wants `on` or `off`")
+      return 1
+    }
+    inventoryEnabled = value === "on"
+    next = { ...next, inventory: inventoryEnabled }
+  }
   let allowCwdChanged = false
   if (allowCwdRaw !== undefined) {
     const raw = allowCwdRaw.trim()
@@ -947,6 +978,10 @@ async function scopesCommand(
       io.err("sensus cloud:          allowed roots: " + effective.allowedCwd.join(", "))
     }
   }
+  if (inventoryEnabled !== null) {
+    io.out(`sensus cloud: inventory   ${inventoryEnabled ? "on (cloud may read bounded host inventory)" : "off"}`)
+  }
+  if (inventoryEnabled === true) warnInventory(io)
   if (deleteEnabled !== null) io.out(`sensus cloud: delete transcripts ${deleteEnabled ? "on" : "off"}`)
   if (deleteEnabled === true) {
     io.err("sensus cloud: warning: transcript deletion is permanent — deleted transcripts are removed with no trash")
@@ -1192,6 +1227,16 @@ async function pairCommand(io: CloudIo, opts: CloudCliOptions, argv: readonly st
     io.err(`sensus cloud pair: ${parsedScopes.error}`)
     return 1
   }
+  const inventoryRaw = stringFlag(flags.values, "inventory")
+  let inventoryFlag: boolean | null = null
+  if (inventoryRaw !== undefined) {
+    const value = inventoryRaw.trim().toLowerCase()
+    if (value !== "on" && value !== "off") {
+      io.err("sensus cloud pair: --inventory wants `on` or `off`")
+      return 1
+    }
+    inventoryFlag = value === "on"
+  }
   let chosenScopes: Scope[] | null = parsedScopes?.ok ? parsedScopes.scopes : null
   let flagPatch: PairingFlagPatch | undefined
   if (allowRaw === undefined && interactive) {
@@ -1204,6 +1249,8 @@ async function pairCommand(io: CloudIo, opts: CloudCliOptions, argv: readonly st
       return 1
     }
   }
+  if (inventoryFlag !== null) flagPatch = { ...(flagPatch ?? {}), inventory: inventoryFlag }
+  const hasFlagPatch = flagPatch !== undefined && Object.keys(flagPatch).length > 0
 
   const identity = loadOrCreateIdentity(home, { uid, allowRoot: approvedRoot })
   if (!identity.ok) {
@@ -1218,16 +1265,17 @@ async function pairCommand(io: CloudIo, opts: CloudCliOptions, argv: readonly st
   }
   const policy = existingPolicy.existed
     ? chosenScopes === null
-      ? existingPolicy.policy
+      ? { ...existingPolicy.policy, ...(flagPatch ?? {}) }
       : { ...existingPolicy.policy, scopes: chosenScopes, ...(flagPatch ?? {}) }
     : { ...defaultPolicy(), scopes: chosenScopes ?? defaultPolicy().scopes, ...(flagPatch ?? {}) }
-  if (!existingPolicy.existed || chosenScopes !== null) {
+  if (!existingPolicy.existed || chosenScopes !== null || hasFlagPatch) {
     const written = writePolicy(home, policy, { uid, allowRoot: approvedRoot })
     if (!written.ok) {
       io.err(`sensus cloud pair: ${written.error}`)
       return 1
     }
   }
+  if (inventoryFlag === true) warnInventory(io)
 
   let code = stringFlag(flags.values, "code")
   if (code === undefined) {

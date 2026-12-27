@@ -11,6 +11,8 @@
  *   sensus init --create-config      headless: scaffold the starter config.json
  *                                    (never overwrites; the installers depend
  *                                    on this — no rc writes, no TUI)
+ *   sensus scrub [--apply] [--json]  redact secrets from Sensus-owned local
+ *                                    logs/transcripts/audit (dry-run default)
  *   sensus [flags]                   boot the TUI (default)
  *
  * Handled BEFORE config resolution / terminal boot, so these work headless
@@ -30,6 +32,9 @@ import { loadSessionFile } from "./session/store.ts"
 import { sessionToMarkdown } from "./session/meta.ts"
 import { SENSUS_VERSION } from "./version.ts"
 import { errorMessage } from "./core/util.ts"
+import { runScrub } from "./scrub.ts"
+
+export { parseScrubArgs, runScrub, SCRUB_USAGE } from "./scrub.ts"
 
 export interface CliIo {
   out(s: string): void
@@ -83,6 +88,7 @@ Usage:
   sensus kill               stop every running sensus daemon (the kill switch; --dry-run)
   sensus events tail        print the local event log (--follow, --type <t>, --since <ms|ISO>)
   sensus triggers tail      print the local trigger log (--follow, --type <t>)
+  sensus scrub              redact secrets from local logs/sessions/audit (dry-run; --apply, --json)
 
 Setup runs INSIDE sensus: a plain first run opens the wizard automatically, and
 /init-wizard (or Ctrl+P → Setup wizard) reopens it. "sensus init" just opens it on boot.
@@ -493,6 +499,12 @@ export function handleCli(argv: readonly string[], io: CliIo, env: NodeJS.Proces
   // the nest guard so it works from inside a sensus pane.
   if (first === "triggers") {
     return { action: "triggers", argv: argv.slice(1) }
+  }
+  // `sensus scrub` is a headless local secret-hygiene pass (docs/operations.md):
+  // dry-run by default, atomic --apply. Handled before the nest guard so it
+  // works from inside a sensus pane too.
+  if (first === "scrub") {
+    return { action: "exit", code: runScrub(argv.slice(1), io, env) }
   }
   // `sensus update` (alias `upgrade`) is headless too (docs/operations.md
   // "Update"): handled before the nest guard so it works from inside a sensus

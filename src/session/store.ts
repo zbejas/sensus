@@ -20,6 +20,7 @@ import { join } from "node:path"
 import { fnv1a } from "../core/util.ts"
 import { parseImageAttachments, type ImageAttachment } from "../core/image.ts"
 import { deriveTitle, readSessionMeta, sessionMetaPath } from "./meta.ts"
+import { redactSessionEvent } from "./redact.ts"
 import type { UsageInfo } from "../agent/provider/provider.ts"
 
 export type { UsageInfo }
@@ -244,7 +245,8 @@ export class SessionFile {
 
   /** Append a batch as one write; retry once after an mkdir for a fresh dir. */
   private write(events: readonly SessionEvent[]): void {
-    const data = events.map((e) => JSON.stringify(e)).join("\n") + "\n"
+    // Redact at the persistence boundary before serialization (docs/sessions.md).
+    const data = events.map((e) => JSON.stringify(redactSessionEvent(e).value)).join("\n") + "\n"
     try {
       appendFileSync(this.path, data, { encoding: "utf8", mode: PRIVATE_FILE_MODE })
       this.secure()

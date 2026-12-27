@@ -13,7 +13,8 @@ reader API, the CLI, and the two log env vars.
 
 | File | Purpose |
 |---|---|
-| `src/core/log.ts` | The whole logging core: `LogRecord` envelope, `createLogger`/`getLogger`/`configureLogger`, levels + severity numbers, redaction, error serialization, rotation, the pretty console renderer, `parseLogLine`/`readLogFile`, `withCorrelation`, `flushLoggerSync` |
+| `src/core/log.ts` | The whole logging core: `LogRecord` envelope, `createLogger`/`getLogger`/`configureLogger`, levels + severity numbers, redaction delegation, error serialization, rotation, the pretty console renderer, `parseLogLine`/`readLogFile`, `withCorrelation`, `flushLoggerSync` |
+| `src/core/redact.ts` | Shared secret redactor for every persistence boundary: `containsSecret`/`redactText`/`redactValue` + precision/count variants, secret-shape patterns, high-entropy heuristic with structural-id allowlists; used by logs, sessions, events, audit, memory safety and `sensus scrub` |
 | `src/agent/log.ts` | `componentLogger(component)` — an agent-side lazy child logger (resolves `getLogger()` per emit so a boot-time `configureLogger` applies) |
 | `src/daemon/log.ts` | The daemon-side twin of `src/agent/log.ts` (same lazy-resolution contract) |
 | `src/daemon/logStrict.ts` | `logStrictEnabled` — the `SENSUS_LOG_STRICT=1` gate for the allow-listed daemon rethrow sites |
@@ -21,6 +22,7 @@ reader API, the CLI, and the two log env vars.
 | `src/daemon/serve.ts` | Boot: `configureLogger` with the runtime-dir path, `SENSUS_LOG_LEVEL`, the instance id, and the bearer token as a literal redaction value |
 | `src/daemon/cli.ts` | `sensus daemon logs` — the reader CLI (pretty/raw, filters, follow) |
 | `tests/unit/core/log.test.ts` | The core unit suite (envelope, redaction, rotation, read-back) |
+| `tests/unit/core/redact.test.ts` | Shared redactor patterns, entropy/structural-id allowlists, value traversal, idempotence |
 | `tests/unit/daemon/logging.test.ts` | Boot wiring + the `SENSUS_LOG_STRICT` gate |
 | `tests/unit/daemon/logsCli.test.ts` | The `sensus daemon logs` CLI behavior |
 
@@ -61,15 +63,29 @@ OTel numbers above (unknown level falls back to `info`).
 
 ### Redaction
 
-Redaction happens on **live values before serialization** (never post-stringify):
+Redaction happens on **live values before serialization** (never post-stringify) through the
+shared `src/core/redact.ts` module:
 
-- Keys matching `SENSITIVE_KEYS` (`authorization`, `token`, `apikey`, `api_key`, `secret`,
-  `password`, `passwd`, `cookie`, case-insensitive) have their value replaced with
-  `[redacted]`.
-- String values are scanned for `Bearer …`, 64-hex, `sk-…`, and `ghp_…` patterns.
+- Keys classified as sensitive (`authorization`, `proxy-authorization`, `token`, `api_key`/
+  `apikey`, `secret`, `client_secret`, `password`/`passwd`/`pwd`, `passphrase`, `cookie`,
+  `private_key`, `credential(s)`, and `*_token`/`*_secret`/`*_api_key`/`*_private_key`
+  variants; camelCase/env names normalized) have their value replaced with `[redacted]`.
+  Structural/usage keys such as `promptTokens`/`totalTokens`/`completionTokens`, `session`,
+  `runId`, `callId`, `client_id`, `instanceId`, `shellId`, `streamId` are untouched.
+- String values are scanned for PEM/OpenSSH/PGP private-key blocks, `Bearer`/`Basic` auth,
+  URL credentials (`scheme://user:pass@host`), secret `KEY=VALUE`/JSON/query assignments,
+  JWTs, GitHub/GitLab/Slack/AWS/GCP/OpenAI/Anthropic/Stripe/npm/PyPI/HuggingFace-style
+  tokens, and long high-entropy strings. UUIDs, ULIDs, hex hashes, SRI digests, prefixed
+  structural ids (`run-…`, `call_…`, `ses_…`, …) and values preceded by structural-id keys
+  are allowlisted from the entropy heuristic.
 - Extra literal values can be passed via `createLogger({ redact: [...] })`; the daemon uses
-  this for the boot bearer token so it can never appear in a record.
-- Serialization is depth/cycle-safe (depth cap 8, cycles → `{"$truncated":true}`).
+  this for the boot bearer token. Literals are scrubbed from the message, serialized errors
+  (message, stack, cause chain) and attributes.
+- Serialization is depth/cycle-safe (depth cap 8, overflow/too-deep → `{"$truncated":true}`)
+  and line-capped at `LOG_LINE_MAX_BYTES`. Redaction is idempotent: already-redacted text
+  produces no further changes. The heuristic is documented residual risk (see
+  [`operations.md`](operations.md) `sensus scrub`); historical files can be cleaned with
+  `sensus scrub`.
 
 ### Correlation
 
@@ -175,6 +191,10 @@ banner; see [`daemon-api.md`](daemon-api.md)). Pretty on a TTY, raw NDJSON when 
   to the serialized line.
 - **Redaction is pre-serialization on live values.** Adding post-`JSON.stringify` scrubbing
   is wrong and will miss structured fields.
+- **One redactor for every boundary.** `src/core/redact.ts` is shared by `core/log.ts`,
+  sessions, events, audit, memory safety and `sensus scrub`; keep new secret shapes there,
+  not in a private pattern list. The heuristic is best-effort (novel or structured secrets
+  can still slip through), so raw user content should still be treated as sensitive.
 - **`componentLogger` resolves `getLogger()` per emit, on purpose.** A child captured once at
   module load would freeze the pre-`configureLogger` (stderr) handle, because `serve.ts`
   configures the file logger only inside `startDaemon`, after every daemon module imported.

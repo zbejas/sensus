@@ -41,6 +41,7 @@ import type { RunRecord } from "./cleanup.ts"
 import type { ConnectorToCloud } from "./protocol.ts"
 import { tunnelOpSpec } from "./ops.ts"
 import type { DaemonUpdateOutcome } from "../../update.ts"
+import { collectHostInventory, type HostInventory } from "./inventory.ts"
 import {
   exportSession,
   isSafeSessionSegment,
@@ -118,6 +119,13 @@ export const CLOUD_CHAT_TASK_MAX_COUNT = 20
 export const CLOUD_CHAT_TASK_TITLE_MAX_CHARS = 200
 export const CLOUD_CHAT_TASK_AGENT_MAX_CHARS = 80
 export const CLOUD_CHAT_TASK_DESCRIPTION_MAX_CHARS = 120
+/** Fraction of a run's timeout at which the host sends its wrap-up signal. */
+export const RUN_WRAP_UP_FRACTION = 0.8
+
+/** `floor(0.8 * timeoutSec * 1000)`: the run wrap-up timer delay in ms. */
+export function runWrapUpDelayMs(timeoutSec: number): number {
+  return Math.floor(timeoutSec * 1000 * RUN_WRAP_UP_FRACTION)
+}
 
 /** One validated cloud chat image, in the local daemon's `chat.send` shape. */
 interface CloudChatImage {
@@ -396,6 +404,11 @@ export interface BrokerOptions {
   memoryStore?: () => MemoryStore
   /** Audit sink for a committed `memory.write`. */
   events?: EventSink
+  /** Host inventory collector (`host.inventory`); test seam. */
+  collectInventory?: () => Promise<HostInventory>
+  /** Test seam for run/wrap/approval timers; defaults to setTimeout/clearTimeout. */
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void
   now?: () => number
   maxStreams?: number
   approvalHardCapMs?: number
@@ -433,6 +446,7 @@ interface StreamRecord {
   offFrame: () => void
   offClose: () => void
   runTimer: ReturnType<typeof setTimeout> | null
+  wrapTimer: ReturnType<typeof setTimeout> | null
   promptTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -564,11 +578,21 @@ export class RelayBroker {
   private control: LocalDaemonLike | null = null
   private controlConnecting: Promise<LocalDaemonLike> | null = null
   private readonly now: () => number
+  private readonly setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+  private readonly clearTimer: (timer: ReturnType<typeof setTimeout>) => void
   private maxStreams: number
   private readonly approvalHardCapMs: number
 
   constructor(private readonly opts: BrokerOptions) {
     this.now = opts.now ?? Date.now
+    this.setTimer =
+      opts.setTimer ??
+      ((fn, ms) => {
+        const timer = setTimeout(fn, ms)
+        timer.unref?.()
+        return timer
+      })
+    this.clearTimer = opts.clearTimer ?? ((timer) => clearTimeout(timer))
     this.maxStreams = Math.min(CLOUD_MAX_STREAMS, Math.max(1, opts.maxStreams ?? opts.policy.maxStreams))
     this.approvalHardCapMs = Math.max(1, opts.approvalHardCapMs ?? CLOUD_APPROVAL_HARD_CAP_MS)
   }
@@ -618,6 +642,14 @@ export class RelayBroker {
         code: "files_read_disabled",
         message:
           "read-only file access is disabled in the local cloud policy; enable it with `sensus cloud scopes --read-files on` and set allowed roots with --allow-cwd",
+      }
+    }
+    if (spec.policyFlag === "inventory" && this.opts.policy.inventory !== true) {
+      return {
+        ok: false,
+        code: "inventory_disabled",
+        message:
+          "host inventory is disabled in the local cloud policy; enable it with `sensus cloud scopes --inventory on`",
       }
     }
     const p = isRecord(params) ? params : {}
@@ -886,6 +918,17 @@ export class RelayBroker {
         return fileRead(this.opts.policy, p)
       case "file.grep":
         return fileGrep(this.opts.policy, p)
+      case "host.inventory": {
+        if (Object.keys(p).length > 0) return invalidRequest("host.inventory takes no params")
+        const collect = this.opts.collectInventory ?? collectHostInventory
+        try {
+          const result = await collect()
+          return { ok: true, result: result as unknown as Record<string, unknown> }
+        } catch (e) {
+          this.opts.onLog?.("warn", `host.inventory collection failed: ${errorMessage(e)}`)
+          return { ok: false, code: "inventory_failed", message: "could not collect the host inventory" }
+        }
+      }
       default:
         // Unreachable: the op table above is the allowlist.
         return { ok: false, code: "unknown_op", message: op }
@@ -932,6 +975,7 @@ export class RelayBroker {
       offFrame: () => {},
       offClose: () => {},
       runTimer: null,
+      wrapTimer: null,
       promptTimer: null,
     }
     this.streams.set(streamId, record)
@@ -1294,10 +1338,15 @@ export class RelayBroker {
     }
     this.openRecord(record, { chatId, shellId })
     if (timeoutSec > 0) {
-      record.runTimer = setTimeout(() => {
+      record.runTimer = this.setTimer(() => {
+        record.runTimer = null
         void this.finishRun(record, "timeout", 1000)
       }, timeoutSec * 1000)
-      record.runTimer.unref?.()
+      // Host-authored wrap-up at 80% of the timebox; the full timeout still kills.
+      record.wrapTimer = this.setTimer(() => {
+        record.wrapTimer = null
+        void this.sendRunWrapUp(record)
+      }, runWrapUpDelayMs(timeoutSec))
     }
     // Subscribe before sending: the daemon can emit events before the response.
     try {
@@ -1359,10 +1408,14 @@ export class RelayBroker {
     if (record.kind === "terminal" || frame.type !== "evt" || typeof frame.event !== "string") return
     if (frame.event === "chat.status" && typeof frame["status"] === "string") {
       record.chatStatus = frame["status"]
-      if (frame["status"] !== "streaming") this.clearPromptTimer(record)
+      if (frame["status"] !== "streaming") {
+        this.clearPromptTimer(record)
+        this.clearWrapTimer(record)
+      }
     } else if (frame.event === "chat.done") {
       record.chatStatus = "idle"
       this.clearPromptTimer(record)
+      this.clearWrapTimer(record)
     } else if (frame.event === "approvals.request" || frame.event === "chat.plan" || frame.event === "sudo.request") {
       this.armPromptTimer(record)
     } else if (frame.event === "approvals.resolved" || frame.event === "sudo.resolved") {
@@ -1372,7 +1425,7 @@ export class RelayBroker {
 
   private armPromptTimer(record: StreamRecord): void {
     if (record.promptTimer !== null) return
-    record.promptTimer = setTimeout(() => {
+    record.promptTimer = this.setTimer(() => {
       record.promptTimer = null
       if (record.closed || record.chatId === null) return
       this.opts.onLog?.("warn", `pending prompt exceeded the connector hard cap (${record.chatId}); aborting the turn`)
@@ -1380,13 +1433,30 @@ export class RelayBroker {
         // best-effort; the chat is still released on close/startup cleanup
       })
     }, this.approvalHardCapMs)
-    record.promptTimer.unref?.()
   }
 
   private clearPromptTimer(record: StreamRecord): void {
     if (record.promptTimer === null) return
-    clearTimeout(record.promptTimer)
+    this.clearTimer(record.promptTimer)
     record.promptTimer = null
+  }
+
+  private clearWrapTimer(record: StreamRecord): void {
+    if (record.wrapTimer === null) return
+    this.clearTimer(record.wrapTimer)
+    record.wrapTimer = null
+  }
+
+  /** Send the fixed host wrap-up to the run's own active chat; no-op when idle/closed. */
+  private async sendRunWrapUp(record: StreamRecord): Promise<void> {
+    if (record.closed || record.chatId === null) return
+    if (record.chatStatus !== null && record.chatStatus !== "streaming") return
+    const chatId = record.chatId
+    try {
+      await record.client.request("chat.wrapUp", { chatId }, 2_000)
+    } catch {
+      // best-effort: the timeout/cleanup path still owns the run
+    }
   }
 
   // -- stream lifecycle -------------------------------------------------------
@@ -1430,8 +1500,9 @@ export class RelayBroker {
     record.closed = true
     this.streams.delete(record.id)
     this.clearPromptTimer(record)
+    this.clearWrapTimer(record)
     if (record.runTimer !== null) {
-      clearTimeout(record.runTimer)
+      this.clearTimer(record.runTimer)
       record.runTimer = null
     }
     try {

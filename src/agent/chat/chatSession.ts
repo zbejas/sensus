@@ -364,6 +364,8 @@ export class ChatSession {
   private readonly chatListeners = new Set<(e: ChatEvent) => void>()
   /** Engine-generated sudo prompt correlation counter (see requestSudoWithEvents). */
   private sudoCounter = 0
+  /** Prompt-bound sudo requests currently waiting on a password (blocks steerActive). */
+  private pendingSudoPrompts = 0
 
   /** Real conversation kept for the provider (includes tool messages). */
   private readonly providerHistory: ProviderMessage[] = []
@@ -373,7 +375,7 @@ export class ChatSession {
    * running generation; `pendingQueue` is flushed as a fresh generation once
    * the current one settles normally.
    */
-  private readonly pendingSteers: Array<{ text: string; images: ImageAttachment[] }> = []
+  private readonly pendingSteers: Array<{ text: string; images: ImageAttachment[]; internal?: boolean }> = []
   private readonly pendingQueue: Array<{ text: string; images: ImageAttachment[] }> = []
   /**
    * Provider-history position of each user message's generation start (the
@@ -695,23 +697,28 @@ export class ChatSession {
     if (this.deps.hasSudoPassword?.() === true) return request(command, hint)
     const requestId = `sudo-${Date.now().toString(36)}-${(++this.sudoCounter).toString(36)}`
     const prompt = hint !== undefined && hint.length > 0 ? hint : "sudo password required"
-    this.emitChat({ kind: "sudo-request", requestId, command, prompt })
-    let onAbort: (() => void) | null = null
-    const aborted = new Promise<string | null>((resolve) => {
-      if (signal.aborted) {
-        resolve(null)
-        return
-      }
-      onAbort = () => resolve(null)
-      signal.addEventListener("abort", onAbort, { once: true })
-    })
-    let password: string | null
+    this.pendingSudoPrompts += 1
+    let password: string | null = null
     try {
-      password = await Promise.race([request(command, hint, requestId), aborted])
-    } catch {
-      password = null
+      this.emitChat({ kind: "sudo-request", requestId, command, prompt })
+      let onAbort: (() => void) | null = null
+      const aborted = new Promise<string | null>((resolve) => {
+        if (signal.aborted) {
+          resolve(null)
+          return
+        }
+        onAbort = () => resolve(null)
+        signal.addEventListener("abort", onAbort, { once: true })
+      })
+      try {
+        password = await Promise.race([request(command, hint, requestId), aborted])
+      } catch {
+        password = null
+      } finally {
+        if (onAbort !== null) signal.removeEventListener("abort", onAbort)
+      }
     } finally {
-      if (onAbort !== null) signal.removeEventListener("abort", onAbort)
+      this.pendingSudoPrompts = Math.max(0, this.pendingSudoPrompts - 1)
     }
     this.emitChat({ kind: "sudo-resolved", requestId, ok: password !== null && password.length > 0 })
     return password
@@ -1797,6 +1804,26 @@ export class ChatSession {
    * is null and there is no turn left to steer. */
   isBusy(): boolean {
     return this.sStatus[0]() === "streaming" && this.controller !== null
+  }
+
+  /**
+   * Host-internal steering: inject `text` into the RUNNING turn's next safe
+   * boundary, regardless of the user's `chat.busySend` setting. Unlike
+   * `handleInput`, this NEVER starts a generation or queues one: it returns
+   * false when the chat is idle / the controller is missing / the turn is
+   * blocked on an approval, plan, ask, compaction, or sudo prompt. An
+   * undrained internal steer is dropped (not re-dispatched) when the turn ends
+   * abnormally, so a host wrap-up signal can never become a fresh turn.
+   */
+  steerActive(text: string): boolean {
+    if (this.sStatus[0]() !== "streaming" || this.controller === null) return false
+    if (this.compacting || this.pendingSudoPrompts > 0) return false
+    if (this.pendingApproval() !== null || this.pendingPlan() !== null || this.pendingAsk() !== null) return false
+    const trimmed = text.trim()
+    if (trimmed.length === 0) return false
+    this.pendingSteers.push({ text: trimmed, images: [], internal: true })
+    this.publishBusyPending()
+    return true
   }
 
   /** Accept a message to inject into the RUNNING turn at its next safe boundary
@@ -3088,7 +3115,14 @@ export class ChatSession {
       // A steer the model never saw (an abort / error / loop-cap exit) is
       // re-dispatched as its own generation so the agent actually answers it,
       // instead of being drained into a dead user bubble. A plain stop already
-      // drained its steers inside the loop.
+      // drained its steers inside the loop. Host-internal steers (see
+      // `steerActive`) are dropped instead: they must never start a new turn.
+      if (this.pendingSteers.some((steer) => steer.internal === true)) {
+        const kept = this.pendingSteers.filter((steer) => steer.internal !== true)
+        this.pendingSteers.length = 0
+        this.pendingSteers.push(...kept)
+        this.publishBusyPending()
+      }
       if (this.pendingSteers.length > 0) {
         this.flushSteers()
       } else if (!controller.signal.aborted && this.pendingBackgroundResults.length > 0) {

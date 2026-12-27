@@ -9,6 +9,7 @@
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { redactTextDetailed, redactValueDetailed } from "../core/redact.ts"
 import { componentLogger } from "./log.ts"
 
 const log = componentLogger("agent.audit")
@@ -28,10 +29,89 @@ export interface AuditEntry {
   path?: string
   /** File writes: prior content (null = the file did not exist). */
   before?: string | null
+  /** True when `before` contained secrets and was redacted; /undo must not restore it. */
+  beforeRedacted?: boolean
+  /** True when `path` itself was redacted; /undo cannot target the original file. */
+  pathRedacted?: boolean
   /** True once an undo has consumed this entry. */
   undone?: boolean
   /** On an undo tombstone: the ts of the entry it consumed. */
   refTs?: number
+}
+
+const STRUCTURAL_AUDIT_KEYS = new Set([
+  "ts",
+  "session",
+  "kind",
+  "tool",
+  "ok",
+  "summary",
+  "path",
+  "before",
+  "undone",
+  "refTs",
+  "beforeRedacted",
+  "pathRedacted",
+])
+
+export interface RedactAuditResult<T> {
+  value: T
+  count: number
+}
+
+/**
+ * Redact one audit entry before it is serialized (also used by `sensus scrub`).
+ * Summary/path/before are scrubbed; when the prior-file snapshot changes, the
+ * entry is flagged `beforeRedacted` so `/undo` refuses to write placeholders
+ * back. Unknown fields are preserved and recursively redacted.
+ */
+export function redactAuditEntry<T extends object>(entry: T): RedactAuditResult<T> {
+  if (entry === null || typeof entry !== "object") return { value: entry, count: 0 }
+  const src = entry as unknown as Record<string, unknown>
+  const out: Record<string, unknown> = { ...src }
+  let count = 0
+
+  const summary = src["summary"]
+  if (typeof summary === "string") {
+    const r = redactTextDetailed(summary)
+    if (r.count > 0) {
+      out["summary"] = r.value
+      count += r.count
+    }
+  }
+
+  const path = src["path"]
+  if (typeof path === "string") {
+    const r = redactTextDetailed(path)
+    if (r.count > 0) {
+      out["path"] = r.value
+      out["pathRedacted"] = true
+      count += r.count
+    }
+  }
+
+  const before = src["before"]
+  if (typeof before === "string") {
+    const r = redactTextDetailed(before)
+    if (r.count > 0) {
+      out["before"] = r.value
+      out["beforeRedacted"] = true
+      count += r.count
+    }
+  }
+
+  for (const [key, value] of Object.entries(src)) {
+    if (STRUCTURAL_AUDIT_KEYS.has(key)) continue
+    if (value === null) continue
+    // Keep the key in context so a sensitive unknown field is redacted whole.
+    const r = redactValueDetailed({ [key]: value })
+    if (r.count > 0) {
+      out[key] = (r.value as Record<string, unknown>)[key]
+      count += r.count
+    }
+  }
+
+  return { value: out as T, count }
 }
 
 const DEFAULT_KEEP = 2000
@@ -60,8 +140,9 @@ export class AuditLog {
 
   record(entry: AuditEntry): void {
     try {
+      const safe = redactAuditEntry(entry).value
       mkdirSync(dirname(this.path), { recursive: true })
-      appendFileSync(this.path, `${JSON.stringify(entry)}\n`, "utf8")
+      appendFileSync(this.path, `${JSON.stringify(safe)}\n`, "utf8")
       this.wrote++
       if (this.wrote > this.keep * 1.2) this.trim()
     } catch (e) {
@@ -88,7 +169,16 @@ export class AuditLog {
     }
     for (let i = lines.length - 1; i >= 0; i--) {
       const e = lines[i]!
-      if (e.kind === "file" && typeof e.path === "string" && e.before !== undefined && !undone.has(e.ts)) return e
+      if (
+        e.kind === "file" &&
+        typeof e.path === "string" &&
+        e.before !== undefined &&
+        !undone.has(e.ts) &&
+        e.beforeRedacted !== true &&
+        e.pathRedacted !== true
+      ) {
+        return e
+      }
     }
     return null
   }
@@ -123,7 +213,7 @@ export class AuditLog {
   private trim(): void {
     try {
       const lines = this.readLines()
-      const kept = lines.slice(Math.max(0, lines.length - this.keep))
+      const kept = lines.slice(Math.max(0, lines.length - this.keep)).map((e) => redactAuditEntry(e).value)
       const tmp = `${this.path}.tmp`
       writeFileSync(tmp, kept.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8")
       renameSync(tmp, this.path)

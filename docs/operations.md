@@ -16,7 +16,8 @@ User guide: https://sensus.sh/docs/development/
 | File | Purpose |
 |---|---|
 | `src/index.tsx` | Boot sequence: CLI dispatch, config, `--resume`, render; spawns the first PTY; computes the setup intent (`setup`/`setupError`) |
-| `src/cli.ts` | `--help` / `--version` / `init` (boot intent) + `secrets` + `update` + `daemon` dispatch + the nest guard (`USAGE`) |
+| `src/cli.ts` | `--help` / `--version` / `init` (boot intent) + `secrets` + `scrub` dispatch + `update` + `daemon` dispatch + the nest guard (`USAGE`) |
+| `src/scrub.ts` | `sensus scrub`: dry-run/apply secret-hygiene pass over Sensus-owned logs, sessions, triggers and audit; atomic 0600 rewrites |
 | `src/update.ts` | `sensus update`/`upgrade` + the cached launch update alert ([Update](#update)) |
 | `src/daemon/cli.ts` | `sensus daemon` lifecycle: `serve`/`start`/`stop`/`status`/`logs` ([`daemon-api.md`](daemon-api.md)) |
 | `src/config/wizard.ts` | Pure setup-wizard logic: step machine, validation, draft→config merge, host-scan seed |
@@ -48,7 +49,8 @@ and from the compiled binary; the interactive `sensus init` marker just boots th
 | `sensus secrets <cmd>` | Manage the encrypted secrets store: `list`, `set <NAME> <value>`, `rm <NAME>`, `migrate` (docs/config.md "Secrets") |
 | `sensus events tail` | Print the durable local event log (schema v1; `--follow`, `--type <t,t>`, `--since <ms\|ISO>`) ([`events.md`](events.md)) |
 | `sensus triggers tail` | Print the durable local trigger log (`--follow`, `--type <t,t>`) ([`triggers.md`](triggers.md)) |
-| `sensus cloud <cmd>` | Pair this host with a Sensus Cloud panel: `pair --cloud <url> [--code] [--allow] [--allow-root] [--no-wait]`, `scopes [--allow] [--delete-transcripts] [--update] [--read-files] [--allow-cwd]`, `status [--json]`, `doctor [--json]`, `enable`, `disable`, `unpair` ([`auth.md`](auth.md)) |
+| `sensus scrub` | Dry-run secret-hygiene pass over local sessions/events/triggers/audit/daemon log; `--apply` rewrites affected files atomically (refuses while the daemon is active), `--json` for machine-readable counts ([Scrub](#scrub-local-logs-and-transcripts)) |
+| `sensus cloud <cmd>` | Pair this host with a Sensus Cloud panel: `pair --cloud <url> [--code] [--allow] [--inventory] [--allow-root] [--no-wait]`, `scopes [--allow] [--delete-transcripts] [--update] [--read-files] [--inventory] [--allow-cwd]`, `status [--json]`, `doctor [--json]`, `enable`, `disable`, `unpair` ([`auth.md`](auth.md)) |
 | `sensus daemon <cmd>` | Run/manage the local daemon (worker): `serve`, `start`, `stop`, `status`, `logs [--follow]`, `install [--dry-run|--linger]`/`uninstall [--dry-run]` ([`daemon-api.md`](daemon-api.md)) |
 | `sensus kill` | Kill switch: stop **every** running sensus daemon this user owns (all runtime dirs, current environment included), then remove stale sockets/pids; `--dry-run` lists without killing ([Daemon](#daemon)) |
 | `sensus init` | Boot the TUI with the setup modal open (optional alias for `/init-wizard`) |
@@ -688,7 +690,8 @@ The log records **activity, not just lifecycle**: `session started`/`session end
 `tool executed` (status, exit code, duration, a bounded target), `turn completed`
 (outcome + why an abort happened), `error raised`, the hidden-shell force-drain warn, and
 the daemon's `previous` restart reason on `daemon started` / `reason` on
-`daemon stopping`. Filter with `--component agent.chat` or `--level warn`.
+`daemon stopping`. Filter with `--component agent.chat` or `--level warn`. The shared
+redactor runs before serialization on messages, errors and attributes.
 
 Env vars:
 
@@ -710,6 +713,45 @@ Read it with `sensus daemon logs` (not `daemon.log`):
 prints `(no daemon log yet — <path>)`; if a raw `daemon.log` exists — the detached
 banner in the runtime dir or the service banner in the state dir — it names that path
 explicitly rather than showing nothing.
+
+### Scrub local logs and transcripts
+
+`sensus scrub` is the local secret-hygiene pass over Sensus-owned files already on disk
+(new writes are redacted at their boundaries; see [`logging.md`](logging.md),
+[`sessions.md`](sessions.md), [`events.md`](events.md) and [`agent-tools.md`](agent-tools.md)).
+It is headless and handled before the nest guard, so it works inside a sensus pane.
+
+```sh
+sensus scrub            # dry-run (default): per-file planned redaction counts
+sensus scrub --json     # same, machine-readable
+sensus scrub --apply    # atomically rewrite only the files that would change
+```
+
+Targets are derived from the config/state/runtime helpers, never arbitrary paths:
+
+- `<dataDir>/sessions/*/tab-*.jsonl` (`SessionFile` transcript generations)
+- `<dataDir>/events.jsonl` and its rotated `events.jsonl.1`
+- `<dataDir>/triggers.jsonl` and its rotated `triggers.jsonl.1` (when present)
+- `<stateDir>/audit.jsonl`
+- `<runtimeDir>/daemon-log.jsonl` and its rotated `daemon-log.jsonl.1`
+
+It **never touches** `config.json`, the secrets store, `instance.json`, memory notes
+(`MEMORY.md`/`HOST.md`/`JOURNAL.md`), session sidecars/assets, or any other user file.
+Dry-run modifies nothing and never prints secret values; `--json` reports
+`{ mode, files: [{ path, kind, redactions, changedLines, corruptLines, changed, applied }], totals }`.
+Corrupt JSONL lines are preserved verbatim and reported as skipped. `--apply` rewrites only
+files with at least one redaction, using a same-dir temp file (`0600`, fsynced) and atomic
+rename, preserving JSONL structure and unknown fields; a second run reports zero changes.
+If a live daemon pidfile is present, `--apply` refuses (exit 1) and tells you to stop the
+daemon first (`sensus daemon stop` or `sensus kill`); dry-run still runs with a warning.
+Redaction is idempotent and shared with the write boundaries.
+
+**Residual risk.** The redactor is heuristic: unrecognized or novel secret shapes may
+survive, and high-entropy values can occasionally be over-redacted. The scrub target set is
+intentionally narrow: an `extensions.eventSink.path` override outside the data dir, raw
+`daemon.log` stdio banners, session metadata sidecars (`*.meta.json` titles/tags) and
+memory notes are not scanned. Stop the daemon before scrubbing so it cannot immediately
+append new data.
 
 ## Exit & lifecycle
 

@@ -28,6 +28,7 @@ import {
   FILE_READ_MAX_LIMIT,
   FILE_READ_MAX_SCAN_BYTES,
   RelayBroker,
+  runWrapUpDelayMs,
 } from "../../../src/daemon/cloud/broker.ts"
 import type { ConnectorToCloud } from "../../../src/daemon/cloud/protocol.ts"
 import type { DaemonFrame, LocalDaemonLike } from "../../../src/daemon/cloud/daemonClient.ts"
@@ -626,6 +627,135 @@ describe("cloud run approval", () => {
   })
 })
 
+describe("cloud run wrap-up signal", () => {
+  interface FakeScheduledTimer {
+    handle: ReturnType<typeof setTimeout>
+    fn: () => void
+    ms: number
+    cleared: boolean
+  }
+
+  function fakeTimers(): {
+    scheduled: FakeScheduledTimer[]
+    setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+    clearTimer: (handle: ReturnType<typeof setTimeout>) => void
+    find: (ms: number) => FakeScheduledTimer
+  } {
+    const scheduled: FakeScheduledTimer[] = []
+    const setTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+      const handle = {} as ReturnType<typeof setTimeout>
+      scheduled.push({ handle, fn, ms, cleared: false })
+      return handle
+    }
+    const clearTimer = (handle: ReturnType<typeof setTimeout>): void => {
+      const found = scheduled.find((timer) => timer.handle === handle)
+      if (found !== undefined) found.cleared = true
+    }
+    const find = (ms: number): FakeScheduledTimer => {
+      const found = scheduled.find((timer) => timer.ms === ms)
+      expect(found).toBeDefined()
+      return found!
+    }
+    return { scheduled, setTimer, clearTimer, find }
+  }
+
+  function wrapBroker(timers: ReturnType<typeof fakeTimers>, client: FakeLocalDaemon, emitted: ConnectorToCloud[]): RelayBroker {
+    return new RelayBroker({
+      policy: { ...defaultPolicy(), scopes: ["view", "orchestrator"] },
+      discover: async () => ({ ok: false, code: "daemon_socket_missing", message: "not running", state: "stopped" }),
+      dataDir: "/nonexistent-cloud-wrap",
+      clientFactory: () => client,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    })
+  }
+
+  test("fires at floor(0.8 * timeoutSec * 1000) on the run's own chat while the full timeout still closes", async () => {
+    expect(runWrapUpDelayMs(100)).toBe(80_000)
+    const timers = fakeTimers()
+    const client = new FakeLocalDaemon()
+    const emitted: ConnectorToCloud[] = []
+    const broker = wrapBroker(timers, client, emitted)
+    const opened = await broker.openStream("run-wrap", "run", { prompt: "do work", timeoutSec: 100 }, (frame) => emitted.push(frame))
+    expect(opened.ok).toBe(true)
+
+    const wrap = timers.find(80_000)
+    const timeout = timers.find(100_000)
+    expect(timers.scheduled).toHaveLength(2)
+    expect(wrap.cleared).toBe(false)
+    expect(timeout.cleared).toBe(false)
+
+    wrap.fn()
+    await Bun.sleep(0)
+    const wrapRequests = client.requests.filter((entry) => entry.op === "chat.wrapUp")
+    expect(wrapRequests).toHaveLength(1)
+    expect(wrapRequests[0]?.params).toEqual({ chatId: "chat_1" })
+    expect(wrapRequests[0]?.params && Object.hasOwn(wrapRequests[0].params, "text")).toBe(false)
+
+    timeout.fn()
+    for (let i = 0; i < 20; i++) {
+      if (emitted.some((frame) => frame.t === "stream.closed")) break
+      await Bun.sleep(5)
+    }
+    const closed = emitted.find((frame) => frame.t === "stream.closed")
+    expect(closed).toMatchObject({ t: "stream.closed", streamId: "run-wrap", code: 1000, reason: "timeout" })
+    // The timeout kill still ran (abort + shell kill) and no wrap-up was sent again.
+    expect(client.requests.some((entry) => entry.op === "chat.abort")).toBe(true)
+    expect(client.requests.some((entry) => entry.op === "terminal.kill")).toBe(true)
+    expect(client.requests.filter((entry) => entry.op === "chat.wrapUp")).toHaveLength(1)
+  })
+
+  test("is cleared on chat.done and stream close, and late callbacks emit no frames", async () => {
+    const timers = fakeTimers()
+    const client = new FakeLocalDaemon()
+    const emitted: ConnectorToCloud[] = []
+    const broker = wrapBroker(timers, client, emitted)
+    const opened = await broker.openStream("run-clear", "run", { prompt: "finish early", timeoutSec: 100 }, (frame) => emitted.push(frame))
+    expect(opened.ok).toBe(true)
+    const wrap = timers.find(80_000)
+    const timeout = timers.find(100_000)
+
+    client.emit({ type: "evt", event: "chat.status", chatId: "chat_1", status: "streaming" })
+    client.emit({ type: "evt", event: "chat.done", chatId: "chat_1" })
+    expect(wrap.cleared).toBe(true)
+    // Even if a stale callback somehow ran after done, no wrap-up/request or frame.
+    wrap.fn()
+    await Bun.sleep(0)
+    expect(client.requests.filter((entry) => entry.op === "chat.wrapUp")).toHaveLength(0)
+
+    // Closing the stream clears both remaining timers and emits no late frames.
+    const framesBeforeClose = emitted.length
+    await broker.closeStream("run-clear", "closed")
+    expect(timeout.cleared).toBe(true)
+    timeout.fn()
+    wrap.fn()
+    await Bun.sleep(0)
+    expect(emitted.length).toBe(framesBeforeClose)
+    expect(client.requests.filter((entry) => entry.op === "chat.wrapUp")).toHaveLength(0)
+
+    // Detaching a fresh run before 80% clears both timers; stale callbacks are no-ops.
+    const timers2 = fakeTimers()
+    const client2 = new FakeLocalDaemon()
+    const emitted2: ConnectorToCloud[] = []
+    const broker2 = wrapBroker(timers2, client2, emitted2)
+    const opened2 = await broker2.openStream("run-detach", "run", { prompt: "later", timeoutSec: 100 }, (frame) =>
+      emitted2.push(frame),
+    )
+    expect(opened2.ok).toBe(true)
+    const wrap2 = timers2.find(80_000)
+    const timeout2 = timers2.find(100_000)
+    await broker2.closeStream("run-detach", "closed")
+    expect(wrap2.cleared).toBe(true)
+    expect(timeout2.cleared).toBe(true)
+    const beforeLate = emitted2.length
+    wrap2.fn()
+    timeout2.fn()
+    await Bun.sleep(0)
+    expect(emitted2.length).toBe(beforeLate)
+    expect(client2.requests.filter((entry) => entry.op === "chat.wrapUp")).toHaveLength(0)
+  })
+})
+
 type SocketListener = (event: unknown) => void
 
 /** A WebSocket stand-in that records outbound frames and replays inbound ones. */
@@ -842,6 +972,17 @@ describe("cloud tunnel daemon.update advertisement", () => {
 
     const noView = await helloFeatures({ ...defaultPolicy(), scopes: [], readFiles: true, allowedCwd: ["/tmp"] })
     expect(noView).not.toContain("files.read")
+  })
+
+  test("advertises host.inventory only when inventory is on and view is granted", async () => {
+    const enabled = await helloFeatures({ ...defaultPolicy(), scopes: ["view"], inventory: true })
+    expect(enabled).toContain("host.inventory")
+
+    const disabled = await helloFeatures({ ...defaultPolicy(), scopes: ["view"], inventory: false })
+    expect(disabled).not.toContain("host.inventory")
+
+    const noView = await helloFeatures({ ...defaultPolicy(), scopes: [], inventory: true })
+    expect(noView).not.toContain("host.inventory")
   })
 })
 

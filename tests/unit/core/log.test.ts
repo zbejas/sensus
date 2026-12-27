@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -138,6 +138,37 @@ describe("log: redaction", () => {
     const raw = lines[0] ?? ""
     expect(raw).not.toContain("topsecret-xyz")
     expect(parseLogLine(raw)?.err?.message).toBe("auth failed: [redacted]")
+  })
+
+  test("secret fixtures never reach the written log file and the file stays valid NDJSON", () => {
+    const dir = mkdtempSync(join(tmpdir(), "log-redact-"))
+    try {
+      const path = join(dir, "app.ndjson")
+      const { logger, flushSync } = createLogger({ path, now, redact: ["literal-secret-value"] })
+      logger.info("calling with Bearer abc.def-123", {
+        api_key: "sk-abcdefghijklmnop",
+        nested: { password: "hunter2", note: "literal-secret-value" },
+      })
+      logger.error("boom", { err: new Error("failed: Bearer topsecret-xyz") })
+      flushSync()
+
+      const raw = readFileSync(path, "utf8")
+      expect(raw).not.toContain("abc.def-123")
+      expect(raw).not.toContain("sk-abcdefghijklmnop")
+      expect(raw).not.toContain("hunter2")
+      expect(raw).not.toContain("literal-secret-value")
+      expect(raw).not.toContain("topsecret-xyz")
+      const records = raw
+        .trim()
+        .split("\n")
+        .map((line) => parseLogLine(line))
+      expect(records).toHaveLength(2)
+      expect(records[0]?.msg).toBe("calling with [redacted]")
+      expect(records[0]?.attributes?.["api_key"]).toBe("[redacted]")
+      expect(records[1]?.err?.message).toBe("failed: [redacted]")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

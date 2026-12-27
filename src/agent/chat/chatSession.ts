@@ -51,12 +51,22 @@ import { builtInAgent, fallbackAgent, resolveSudoPrompt, type AgentDef } from ".
 import { type CompletedToolCall, type ProviderMessage, type StreamResult, type UsageInfo } from "../provider/provider.ts"
 import { parseSlash, type SlashCommand } from "../slash.ts"
 import { trustPatternFor, type TrustPattern } from "../tools/approval.ts"
-import { activeJobs } from "../tools/jobs.ts"
+import {
+  activeJobs,
+  clearJobs,
+  countRunningSubagentTasks,
+  getBackgroundTask,
+  killBackgroundJob,
+  listBackgroundTasks,
+  startBackgroundSubagentJob,
+  subscribeBackgroundTasks,
+} from "../tools/jobs.ts"
 import {
   applyFilePlan,
   approvalDecision,
   type ApprovalDecision,
-  clearJobs,
+  type BackgroundTaskEvent,
+  type BackgroundTaskInfo,
   type FilePlan,
   executeTool,
   isMemoryWrite,
@@ -70,6 +80,8 @@ import {
   TOOL_SPECS,
   toolApprovalDetail,
   toolParamsSummary,
+  truncateHeadTail,
+  type ToolExecution,
   type ToolSpec,
 } from "../tools.ts"
 import { abbreviateHome, buildContextBlock, collectGitStatus, tailFingerprint, trimBlankSpam } from "../context.ts"
@@ -180,6 +192,32 @@ const REVEAL_DRAIN_FAILSAFE_MS = 3000
  */
 export const DOOM_LOOP_THRESHOLD = 3
 
+/** Max tool calls executed concurrently inside one assistant turn. */
+const TOOL_PARALLEL_MAX = 4
+/** Max running read-only subagent tasks per chat session. */
+const MAX_SUBAGENT_CONCURRENT = 3
+/** Output/result chars carried by a background-result wakeup message. */
+const BACKGROUND_RESULT_MAX = 16_000
+/** Max chars kept from one subagent's final answer. */
+const SUBAGENT_RESULT_MAX = 32_000
+
+/** Tools whose calls are independent enough to run in parallel (bounded by
+ * TOOL_PARALLEL_MAX) when no call in the batch blocks on a prompt. Mutating
+ * tools, file writes, shell_session, ask_user and approvals stay sequential. */
+const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
+  "shell_background",
+  "read_file",
+  "view_image",
+  "get_scrollback",
+  "session_search",
+  "session_list",
+  "session_view",
+  "skills_list",
+  "skill_view",
+  "host_scan",
+  "subagent",
+])
+
 /** Per-ChatSession job scope counter (background jobs are tagged so `/clear`
  * only drops the clearing session's jobs — the registry is process-global). */
 let chatSessionScopeSeq = 0
@@ -204,6 +242,12 @@ export class ChatSession {
   private readonly deps: ChatSessionDeps
   /** Stable id tagging this session's background jobs (per-session `/clear`). */
   private readonly jobScope = `chat-${++chatSessionScopeSeq}`
+  /** Background-task completion subscription (unsubscribed on endSession). */
+  private readonly unsubBackgroundTasks: () => void
+  /** Finished background results waiting for a safe boundary / idle wakeup. */
+  private readonly pendingBackgroundResults: Array<{ text: string; display: string }> = []
+  /** Running foreground shell calls exposed for Ctrl+B / `chat.background`. */
+  private readonly activeForegrounds = new Map<string, { command: string; detach: () => number | null }>()
   /** Instance id carried on emitted extension events (docs/extensions.md). */
   private readonly sessionId: string
   /**
@@ -441,6 +485,7 @@ export class ChatSession {
     this.sToolDetails[1](cfg.chat.toolOutput)
     this.sAnimations[1](cfg.chat.animations)
     this.sCardStyle[1](cfg.chat.cardStyle)
+    this.unsubBackgroundTasks = subscribeBackgroundTasks((ev) => this.handleBackgroundTaskFinished(ev))
     if (!this.hasKey()) this.setStatus("disabled")
   }
 
@@ -1200,6 +1245,7 @@ export class ChatSession {
     this.restoredMark = 0
     this.pendingSteers.length = 0
     this.pendingQueue.length = 0
+    this.pendingBackgroundResults.length = 0
     this.publishBusyPending()
     this.generationRewound = false
     this.book.clearTrust()
@@ -1208,6 +1254,7 @@ export class ChatSession {
     // /clear discards the transcript, so this session's background jobs must
     // not stay alive as stale entries (scoped: other tabs' jobs are untouched).
     clearJobs(this.jobScope)
+    this.activeForegrounds.clear()
     this.reportedJobCount = 0
     this.usageAnchor = null
     this.lastTailFingerprint = null
@@ -1219,6 +1266,7 @@ export class ChatSession {
     this.sCardExpand[1](new Map())
     this.reveal.reset()
     this.emitChat({ kind: "reset", messages: [] })
+    this.emitBackgroundTasks()
   }
 
   // ---- rewind (docs/ui.md "Rewind") -----------------------------------------
@@ -1553,9 +1601,117 @@ export class ChatSession {
     }
   }
 
-  /** Live background jobs started by THIS session (status-bar jobs chip). */
+  /** Live background jobs/tasks started by THIS session (status-bar jobs chip). */
   activeJobCount(): number {
     return activeJobs(this.jobScope).length
+  }
+
+  /** Bounded background-task summaries for UI/ChatMeta/Cloud (owner stripped). */
+  backgroundTasks(): BackgroundTaskInfo[] {
+    return listBackgroundTasks(this.jobScope, 20).map((t) => {
+      const { owner: _owner, ...rest } = t
+      return rest
+    })
+  }
+
+  /**
+   * Move the newest running foreground hidden-shell call to the background
+   * (Ctrl+B / `chat.background`). Returns the new job id, or an error.
+   */
+  detachForegroundShell(): { ok: boolean; jobId?: number; error?: string } {
+    const entries = [...this.activeForegrounds.entries()]
+    const latest = entries[entries.length - 1]
+    if (latest === undefined) return { ok: false, error: "no_running_foreground_command" }
+    const [callId, handle] = latest
+    const jobId = handle.detach()
+    if (jobId === null) {
+      this.activeForegrounds.delete(callId)
+      return { ok: false, error: "command_already_finished" }
+    }
+    this.activeForegrounds.delete(callId)
+    this.emitBackgroundTasks()
+    return { ok: true, jobId }
+  }
+
+  /** Kill one of THIS session's background tasks (owner-checked). */
+  killBackgroundTask(taskId: number): { ok: boolean; error?: string } {
+    const info = getBackgroundTask(taskId)
+    if (info === null || info.owner !== this.jobScope) return { ok: false, error: "task_not_found" }
+    const res = killBackgroundJob(taskId)
+    if (res.ok) this.emitBackgroundTasks()
+    return res.ok ? { ok: true } : { ok: false, error: res.error ?? "kill_failed" }
+  }
+
+  private emitBackgroundTasks(): void {
+    try {
+      this.emitChat({ kind: "background-tasks", tasks: this.backgroundTasks() })
+    } catch {
+      // observers must never break task bookkeeping
+    }
+  }
+
+  /**
+   * A background shell job or subagent task finished for this session: format
+   * its result and either inject it at the running turn's next safe boundary
+   * or wake the idle chat with a synthetic generation.
+   */
+  private handleBackgroundTaskFinished(ev: BackgroundTaskEvent): void {
+    const t = ev.task
+    if (t.owner !== this.jobScope) return
+    const label =
+      t.kind === "subagent"
+        ? `subagent ${t.agent ?? "agent"}${t.description !== undefined && t.description.length > 0 ? ` — ${t.description}` : ""}`
+        : t.title
+    const status =
+      t.status === "timedout"
+        ? "timed out"
+        : t.status === "error"
+          ? `failed${t.exitCode !== undefined && t.exitCode !== null ? ` (exit ${t.exitCode})` : ""}`
+          : t.kind === "shell" && t.exitCode !== undefined && t.exitCode !== null
+            ? `exit ${t.exitCode}`
+            : "finished"
+    const display = `⚙ background task #${t.id} finished — ${label} (${status})`
+    const body = truncateHeadTail(ev.output, BACKGROUND_RESULT_MAX)
+    const text =
+      `<background-result task="${t.id}" kind="${t.kind}" status="${t.status}">\n` +
+      `${label}\n${body.length > 0 ? body : "(no output)"}\n</background-result>`
+    this.pendingBackgroundResults.push({ text, display })
+    this.emitBackgroundTasks()
+    queueMicrotask(() => this.scheduleBackgroundResultFlush())
+  }
+
+  private scheduleBackgroundResultFlush(): void {
+    if (this.pendingBackgroundResults.length === 0) return
+    if (this.controller !== null || this.compacting) return
+    // A disabled/no-key session fails inside sendMessage; still wake once so
+    // the result is visible rather than silently dropped.
+    this.flushBackgroundResults()
+  }
+
+  /** Inject due background results into the running turn's provider history. */
+  private drainBackgroundResults(): void {
+    if (this.pendingBackgroundResults.length === 0) return
+    const batch = this.pendingBackgroundResults.splice(0, this.pendingBackgroundResults.length)
+    for (const entry of batch) {
+      this.addSystem(entry.display)
+      this.providerHistory.push({ role: "user", content: entry.text })
+    }
+  }
+
+  /** Start one synthetic generation carrying pending background results. */
+  private flushBackgroundResults(): void {
+    if (this.generationRewound || this.pendingBackgroundResults.length === 0) return
+    if (this.controller !== null || this.compacting) return
+    const batch = this.pendingBackgroundResults.splice(0, this.pendingBackgroundResults.length)
+    const text = batch.map((b) => b.text).join("\n\n")
+    const display = batch.map((b) => b.display).join("\n")
+    this.dispatchSyntheticGeneration(text, display)
+  }
+
+  private dispatchSyntheticGeneration(text: string, display: string): void {
+    void this.sendMessage(text, [], { synthetic: true, display }).catch((e: unknown) =>
+      log.error("background result generation failed", { err: e, session: this.sessionId }),
+    )
   }
 
   // ---- commands / sending ------------------------------------------------------
@@ -1857,6 +2013,11 @@ export class ChatSession {
       // `tools` list says (the guard in gateDecision is the enforcement; this
       // keeps the model from being tempted). docs/agents.md `readonly`.
       if (readonly && READONLY_DENIED_TOOLS.has(n)) return false
+      // A background read-only subagent has no one to answer ask_user and
+      // cannot nest subagents.
+      if (this.deps.readonlyAutoApprove === true && (n === "ask_user" || n === "subagent" || n === "shell_session")) {
+        return false
+      }
       // A disabled memory drops its tools so the model is never told about
       // capabilities it cannot use (Hermes behavior, docs/memory.md).
       if (memoryOff && (n === "memory" || n === "host_scan")) return false
@@ -2316,27 +2477,46 @@ export class ChatSession {
     )
   }
 
-  private async sendMessage(text: string, images: readonly ImageAttachment[] = []): Promise<void> {
+  private async sendMessage(
+    text: string,
+    images: readonly ImageAttachment[] = [],
+    opts: { synthetic?: boolean; display?: string } = {},
+  ): Promise<void> {
+    const synthetic = opts.synthetic === true
+    // Synthetic wakes (background results, queue/steer flushes) have no user
+    // bubble; record their system line before capability checks so a result is
+    // still visible instead of silently dropped on a keyless session.
+    if (synthetic && opts.display !== undefined && opts.display.length > 0) {
+      this.addSystem(opts.display)
+    }
     if (!this.hasKey()) {
       this.setStatus("disabled")
       this.addError("no API key for this endpoint — set its apiKey in config.json (endpoints.<name>.apiKey)")
       this.deps.toast("no API key for this endpoint — see the error in chat", "error", 4500)
       return
     }
-    this.pushHistory(text)
+    if (!synthetic) this.pushHistory(text)
 
     const endpoint = this.endpoint()
     const model = this.modelName()
     // Loop cap for THIS generation: read once from config (chat.maxToolTurns;
     // null = no cap) so a settings change applies to the next message.
-    const maxToolTurns = this.deps.getConfig().chat.maxToolTurns
+    // Background read-only subagents get a bounded loop so a child cannot run
+    // away with no one watching.
+    const cfgMaxTurns = this.deps.getConfig().chat.maxToolTurns
+    const maxToolTurns =
+      this.deps.readonlyAutoApprove === true ? Math.min(cfgMaxTurns ?? 10, 10) : cfgMaxTurns
 
     const attachments = images.length > 0 ? [...images] : undefined
     // Auto-title: only the FIRST user prompt of this session (resumed sessions
     // restore their user messages, so they are never "first" again).
-    const isFirstPrompt = !this.sMessages[0]().some((m) => m.role === "user")
-    const userMsg = this.pushMessage({ role: "user", content: text, ...(attachments !== undefined ? { images: attachments } : {}) })
-    this.deps.file().append({ ts: userMsg.ts, type: "user_message", content: text, ...(attachments !== undefined ? { images: attachments } : {}) })
+    let isFirstPrompt = false
+    let userMsg: ChatMessage | null = null
+    if (!synthetic) {
+      isFirstPrompt = !this.sMessages[0]().some((m) => m.role === "user")
+      userMsg = this.pushMessage({ role: "user", content: text, ...(attachments !== undefined ? { images: attachments } : {}) })
+      this.deps.file().append({ ts: userMsg.ts, type: "user_message", content: text, ...(attachments !== undefined ? { images: attachments } : {}) })
+    }
 
     this.setStatus("streaming")
     this.sStreamingSince[1](Date.now())
@@ -2468,11 +2648,11 @@ export class ChatSession {
       // emitted once per generation as its own provider-history message, so
       // earlier requests' prefixes stay byte-identical. Volatility (fresh
       // tail snapshot, approval mode) lands at the tail where it belongs.
-      const contextBlock = await this.buildContextBlockForMessage(controller.signal)
+      const contextBlock = synthetic ? null : await this.buildContextBlockForMessage(controller.signal)
       if (this.generationRewound) return
       // Mark the history position this user message starts at (before its
       // context block + text), so a later rewind can truncate precisely.
-      this.providerHistoryMarks.set(userMsg.id, this.providerHistory.length)
+      if (userMsg !== null) this.providerHistoryMarks.set(userMsg.id, this.providerHistory.length)
       if (contextBlock !== null) this.providerHistory.push({ role: "user", content: contextBlock })
       this.providerHistory.push({ role: "user", content: text, ...(attachments !== undefined ? { images: attachments } : {}) })
 
@@ -2512,6 +2692,7 @@ export class ChatSession {
         // model sees it on this request. Append-only — the prompt cache prefix
         // stays intact (docs/agent.md "Prompt caching").
         this.drainSteers()
+        this.drainBackgroundResults()
 
         // Request assembly: system + durable history (the context block is
         // already IN the history — nothing is injected here). Tools are the
@@ -2703,19 +2884,13 @@ export class ChatSession {
           // this turn yields ≥2 gated calls, collect the whole plan's decisions
           // BEFORE executing, so the user approves the task as one ordered plan.
           const batch = await this.resolveApprovalBatch(toolCalls, controller.signal)
-          const results: ProviderMessage[] = []
-          for (const call of toolCalls) {
-            // A rewind during an earlier call in this batch stops the rest:
-            // never render/run a call whose turn was already rewound.
-            if (this.generationRewound) break
-            // The result is already capped + spilled at the tool boundary
-            // (docs/config.md "tool_output"); the bytes appended here are the
-            // bytes kept forever (no retroactive rewrites — prompt-cache
-            // invariant). A batch member skips its own pending wait (its decision
-            // was collected by the plan).
-            const modelText = await this.runToolCall(call, controller.signal, batch?.get(call.id))
-            results.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: modelText })
-          }
+          // The result is already capped + spilled at the tool boundary
+          // (docs/config.md "tool_output"); the bytes appended here are the
+          // bytes kept forever (no retroactive rewrites — prompt-cache
+          // invariant). A batch member skips its own pending wait (its decision
+          // was collected by the plan). Independent calls run in a bounded
+          // parallel pool; order-dependent/mutating calls stay sequential.
+          const results = await this.runToolCalls(toolCalls, controller.signal, batch)
           if (this.generationRewound) break
           this.providerHistory.push(...results)
           // Nearest-AGENTS.md attach: a read_file may have entered a project
@@ -2850,7 +3025,7 @@ export class ChatSession {
         // stranded: run one more turn so the model actually responds to it
         // (docs/config.md `chat.busySend`). The next iteration drains it before
         // assembling the request.
-        if (this.pendingSteers.length > 0) continue
+        if (this.pendingSteers.length > 0 || this.pendingBackgroundResults.length > 0) continue
         break
       }
       // Leftover steers (an abort / error / loop-cap exit) are answered by the
@@ -2916,6 +3091,10 @@ export class ChatSession {
       // drained its steers inside the loop.
       if (this.pendingSteers.length > 0) {
         this.flushSteers()
+      } else if (!controller.signal.aborted && this.pendingBackgroundResults.length > 0) {
+        // A background task finished during this turn but was not drained
+        // before an abnormal exit: answer it as its own synthetic generation.
+        this.flushBackgroundResults()
       } else if (!controller.signal.aborted) {
         // Queue flush (docs/config.md `chat.busySend` "queue"): a message the
         // user queued while this reply streamed becomes the NEXT generation. An
@@ -3026,9 +3205,17 @@ export class ChatSession {
     // session trust, `permission` allow or ApprovalPolicy can wave a mutation
     // through. The guard is enforced here — the single execution-layer gate —
     // not merely in the agent's prompt.
-    if (this.agentDef().readonly === true) {
+    if (this.agentDef().readonly === true || this.deps.readonlyAutoApprove === true) {
       const guardDenied = readonlyGuardDecision(call.name, args)
       if (guardDenied !== null) return guardDenied
+      if (this.deps.readonlyAutoApprove === true && (call.name === "ask_user" || call.name === "subagent")) {
+        return {
+          gate: true,
+          action: "deny",
+          denySource: "guard",
+          denyReason: `read-only subagent may not call ${call.name}`,
+        }
+      }
     }
     let decision = approvalDecision(
       call.name,
@@ -3079,6 +3266,12 @@ export class ChatSession {
           decision = { gate: false, action: "allow", allowSource: "policy" }
         }
       }
+    }
+    // Background read-only subagent: the spawn itself was approved by the
+    // parent; calls that passed the read-only guard and were not explicitly
+    // denied run without an approval card nobody could answer.
+    if (this.deps.readonlyAutoApprove === true && decision.action !== "deny") {
+      return { gate: false, action: "allow" }
     }
     return decision
   }
@@ -3266,10 +3459,40 @@ export class ChatSession {
    */
   endSession(reason = "closed"): void {
     try {
+      this.unsubBackgroundTasks()
+    } catch {
+      // already unsubscribed
+    }
+    clearJobs(this.jobScope)
+    this.pendingBackgroundResults.length = 0
+    this.activeForegrounds.clear()
+    try {
       this.emit({ type: "session-end", ts: Date.now(), session: this.sessionId, reason })
     } catch {
       // an audit event must never break teardown
     }
+  }
+
+  /**
+   * Run one prompt to completion for a background read-only subagent child and
+   * return its final answer text (bounded). Never throws.
+   */
+  async runBackgroundTask(text: string): Promise<string> {
+    try {
+      await this.sendMessage(text, [])
+    } catch (e) {
+      return `background task failed: ${errorMessage(e)}`
+    }
+    const msgs = this.sMessages[0]()
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]
+      if (m !== undefined && m.role === "assistant" && m.local !== true && m.content.trim().length > 0) {
+        return truncateHeadTail(m.content.trim(), SUBAGENT_RESULT_MAX)
+      }
+    }
+    const err = [...msgs].reverse().find((m) => m.role === "error" && m.content.trim().length > 0)
+    if (err !== undefined) return err.content.trim()
+    return "(subagent returned no answer)"
   }
 
   /** Plan an edit_file/write_file call WITHOUT writing (the diff the user
@@ -3346,6 +3569,175 @@ export class ChatSession {
       return d === undefined ? l : { ...l, status: (d === "accept" ? "approved" : "rejected") as PlanLineStatus }
     })
     this.patchMessage(msg.id, { plan: { ...plan, lines, resolved: true, outcome: "committed" } })
+  }
+
+  /**
+   * Run a turn's tool calls: independent read-only/background calls in a
+   * bounded parallel pool, everything mutating/order-dependent/gated inline
+   * sequentially (preserving cards, approvals and provider result order).
+   */
+  private async runToolCalls(
+    toolCalls: readonly CompletedToolCall[],
+    signal: AbortSignal,
+    batch: Map<string, "accept" | "reject"> | null,
+  ): Promise<ProviderMessage[]> {
+    const sequential = async (): Promise<ProviderMessage[]> => {
+      const results: ProviderMessage[] = []
+      for (const call of toolCalls) {
+        // A rewind during an earlier call in this batch stops the rest:
+        // never render/run a call whose turn was already rewound.
+        if (this.generationRewound) break
+        const modelText = await this.runToolCall(call, signal, batch?.get(call.id))
+        results.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: modelText })
+      }
+      return results
+    }
+    if (toolCalls.length <= 1 || !this.parallelSafeBatch(toolCalls, batch)) return sequential()
+    const results: Array<ProviderMessage | undefined> = new Array(toolCalls.length)
+    let next = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (this.generationRewound) return
+        const idx = next++
+        if (idx >= toolCalls.length) return
+        const call = toolCalls[idx]
+        if (call === undefined) return
+        const modelText = await this.runToolCall(call, signal, batch?.get(call.id))
+        results[idx] = { role: "tool", toolCallId: call.id, toolName: call.name, content: modelText }
+      }
+    }
+    const n = Math.min(TOOL_PARALLEL_MAX, toolCalls.length)
+    await Promise.all(Array.from({ length: n }, () => worker()))
+    return results.filter((r): r is ProviderMessage => r !== undefined)
+  }
+
+  /** True when every call in the batch can run concurrently (safe tools, no
+   * inline approval wait / ask_user / file mutation / shell_session). */
+  private parallelSafeBatch(
+    toolCalls: readonly CompletedToolCall[],
+    batch: Map<string, "accept" | "reject"> | null,
+  ): boolean {
+    for (const call of toolCalls) {
+      if (!PARALLEL_SAFE_TOOLS.has(call.name)) return false
+      const args = parseToolArguments(call.arguments)
+      if (call.name === "subagent" && typeof args["task"] === "number") return false
+      const decision = this.gateDecision(call, args)
+      if (decision.action === "deny") continue
+      if (batch?.has(call.id) === true) continue
+      if (decision.gate) return false
+    }
+    return true
+  }
+
+  /** Spawn or cancel one read-only background subagent task (the `subagent`
+   * tool executor; called after its approval gate). Never throws. */
+  private spawnSubagentCall(args: Record<string, unknown>): ToolExecution {
+    const taskRaw = args["task"]
+    if (typeof taskRaw === "number" && Number.isFinite(taskRaw)) {
+      if (args["kill"] !== true) {
+        return { ok: false, result: "subagent: task ids only support kill: true", preview: "task id needs kill" }
+      }
+      const taskId = Math.floor(taskRaw)
+      const killed = this.killBackgroundTask(taskId)
+      if (!killed.ok) {
+        return { ok: false, result: `subagent: ${killed.error ?? "task_not_found"}`, preview: "task not found" }
+      }
+      return { ok: true, result: `killed subagent task #${taskId}`, preview: `killed task #${taskId}` }
+    }
+    const agentName = typeof args["agent"] === "string" ? args["agent"].trim() : ""
+    const prompt = typeof args["prompt"] === "string" ? args["prompt"] : ""
+    const rawDescription = typeof args["description"] === "string" ? args["description"].trim() : ""
+    const catalog = this.deps.getAgents?.()
+    const readonlyNames = catalog
+      ? catalog.agents.filter((a) => a.readonly === true).map((a) => a.name)
+      : ["scout", "ask"]
+    const available = readonlyNames.length > 0 ? readonlyNames.join(", ") : "none"
+    if (agentName.length === 0) {
+      return {
+        ok: false,
+        result: `subagent: agent is required (read-only agents: ${available})`,
+        preview: "agent required",
+      }
+    }
+    if (prompt.trim().length === 0) {
+      return { ok: false, result: "subagent: prompt is required", preview: "prompt required" }
+    }
+    const def = catalog?.byName[agentName] ?? builtInAgent(agentName)
+    if (def === null) {
+      return {
+        ok: false,
+        result: `subagent: unknown agent "${agentName}" (read-only agents: ${available})`,
+        preview: "unknown agent",
+      }
+    }
+    if (def.readonly !== true) {
+      return {
+        ok: false,
+        result: `subagent: agent "${agentName}" is not read-only — background subagents must use a readonly agent (available: ${available})`,
+        preview: "agent not read-only",
+      }
+    }
+    if (this.deps.createSubagentChat === undefined) {
+      return { ok: false, result: "subagent: unavailable here (no chat host wired)", preview: "subagent unavailable" }
+    }
+    if (countRunningSubagentTasks(this.jobScope) >= MAX_SUBAGENT_CONCURRENT) {
+      return {
+        ok: false,
+        result: `subagent: too many running background subagents (max ${MAX_SUBAGENT_CONCURRENT}) — wait for one to finish or kill one`,
+        preview: "subagent limit",
+      }
+    }
+    const firstLine = prompt.trim().split("\n")[0] ?? "subagent task"
+    const description = (rawDescription.length > 0 ? rawDescription : firstLine).slice(0, 120)
+    const child = this.deps.createSubagentChat({
+      agent: def.name,
+      description,
+      endpoint: this.endpointName(),
+      model: this.modelName(),
+      terminal: () => this.terminalSnapshot(),
+    })
+    if (child === null) {
+      return { ok: false, result: "subagent: could not create child session", preview: "subagent failed to start" }
+    }
+    try {
+      child.setAgentSelection(def.name)
+      child.setModelSelection(this.endpointName(), this.modelName())
+      child.attachTerminal(() => this.terminalSnapshot())
+    } catch {
+      // a stubbed child handle may omit these hooks
+    }
+    const taskId = startBackgroundSubagentJob({
+      owner: this.jobScope,
+      agent: def.name,
+      description,
+      run: async (signal) => {
+        const abort = (): void => {
+          try {
+            child.abort("background-task")
+          } catch {
+            // child may already have settled
+          }
+        }
+        if (signal.aborted) abort()
+        else signal.addEventListener("abort", abort, { once: true })
+        try {
+          const answer = await child.runBackgroundTask(prompt)
+          return truncateHeadTail(answer, SUBAGENT_RESULT_MAX)
+        } finally {
+          signal.removeEventListener("abort", abort)
+          try {
+            child.endSession("subagent-finished")
+          } catch {
+            // teardown is best-effort
+          }
+        }
+      },
+    })
+    this.emitBackgroundTasks()
+    const text =
+      `started background subagent task #${taskId} (agent: ${def.name}) — its result arrives automatically as a ` +
+      `background-result message; kill with subagent {task: ${taskId}, kill: true}`
+    return { ok: true, result: text, preview: `▶ task #${taskId}` }
   }
 
   /**
@@ -3524,6 +3916,28 @@ export class ChatSession {
       }
     }
 
+    if (call.name === "subagent") {
+      this.patchToolCard(call.id, { status: "running" })
+      const startedAt = Date.now()
+      const out = this.spawnSubagentCall(args)
+      this.deps.audit?.record({
+        ts: Date.now(),
+        kind: "other",
+        tool: call.name,
+        summary: toolParamsSummary(call.name, args),
+        ok: out.ok,
+      })
+      this.emitRan(call, out.ok, null)
+      this.logToolExecuted(call, args, {
+        ok: out.ok,
+        aborted: false,
+        durationMs: Date.now() - startedAt,
+      })
+      if (!out.ok && !signal.aborted) this.emitErrorRaised("tool", out.preview.length > 0 ? out.preview : out.result, call.name)
+      this.book.updateCard(call, out.ok ? "done" : "error", out.preview, { output: out.preview, exitCode: null }, null, out.result)
+      return out.result
+    }
+
     this.patchToolCard(call.id, { status: "running" })
     const startedAt = Date.now()
     // The pane cwd the call resolved paths against. `shell_session` can change
@@ -3536,6 +3950,10 @@ export class ChatSession {
       paneCwd: paneCwdBefore,
       jobScope: this.jobScope,
       signal,
+      onForegroundCommand: (handle) => {
+        if (handle === null) this.activeForegrounds.delete(call.id)
+        else this.activeForegrounds.set(call.id, { command: handle.command, detach: handle.detach })
+      },
       // The `reload` tool applies config/AGENTS.md/agents/skills/MCP edits
       // in-process (the /reload action) instead of typing /reload into the pane.
       reloadConfig: this.deps.reloadConfig,
@@ -3560,6 +3978,8 @@ export class ChatSession {
       skills: this.skillCatalogForAgent(),
       toolOutput: this.deps.getConfig().toolOutput,
       toolOutputDir: toolOutputDir(sensusStateDir()),
+    }).finally(() => {
+      this.activeForegrounds.delete(call.id)
     })
     if (exec.images !== undefined && exec.images.length > 0) this.pendingToolImages.set(call.id, exec.images)
     // Mid-turn cwd drift (docs/agent-context.md "Context injection"): a `cd`

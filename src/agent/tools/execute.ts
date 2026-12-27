@@ -531,7 +531,24 @@ async function executeToolInner(
         const timeoutS = typeof toRaw === "number" && Number.isFinite(toRaw) && toRaw > 0 ? toRaw : undefined
         const cwdArg = argString(args, "cwd")
         const cwd = cwdArg !== null && cwdArg.length > 0 ? resolveToolPath(cwdArg, ctx.paneCwd) : ctx.paneCwd
-        const runOpts = { command, cwd, timeoutS, signal: ctx.signal }
+        const runOpts = {
+          command,
+          cwd,
+          timeoutS,
+          signal: ctx.signal,
+          owner: ctx.jobScope,
+          ...(ctx.onForegroundCommand !== undefined
+            ? { onForeground: (h: { detach: () => number | null; command: string }) => ctx.onForegroundCommand?.(h) }
+            : {}),
+        }
+        /** A foreground command moved to the background (Ctrl+B): return the
+         * job handle to the model immediately instead of waiting for it. */
+        const detachedExecution = (r: RunCommandResult): ToolExecution | null => {
+          if (r.detached !== true || r.jobId === undefined) return null
+          ctx.onForegroundCommand?.(null)
+          const text = `moved to background job #${r.jobId} (still running; shell_background with job: ${r.jobId} reports status/new output; kill: true stops it)`
+          return { ok: true, result: text, preview: `▶ job #${r.jobId}`, exitCode: null }
+        }
 
         /** Resolve the sudo password via the seam; abort resolves as null (the
          * popup can outlive the generation's abort — the user may be slow).
@@ -602,6 +619,8 @@ async function executeToolInner(
         } else {
           r = await runHiddenCommand(runOpts)
         }
+        const detachedFirst = detachedExecution(r)
+        if (detachedFirst !== null) return detachedFirst
 
         // Handle a sudo password failure in the OUTPUT, regardless of the exit
         // code: a trailing `echo "rc=$?"` masks the real status. Skip the
@@ -634,6 +653,8 @@ async function executeToolInner(
             if (password === null || password.length === 0) break
             submissions++
             r = await runWithSudo(password)
+            const detachedRetry = detachedExecution(r)
+            if (detachedRetry !== null) return detachedRetry
             if (!isSudoPasswordFailure(r.output)) {
               const text = runCommandResultText(r) + SUDO_TICKET_NOTE
               return { ok: !r.timedOut, result: text, preview: previewOf(text), exitCode: r.exitCode }
@@ -667,6 +688,7 @@ async function executeToolInner(
           return { ok: false, result: text, preview: previewOf(text), exitCode: r.exitCode }
         }
         if (r.aborted) return { ok: false, result: "aborted by user (process killed)", preview: "aborted by user", exitCode: null }
+        ctx.onForegroundCommand?.(null)
         const text = runCommandResultText(r) + (submissions > 0 ? SUDO_TICKET_NOTE : "")
         return { ok: !r.timedOut, result: text, preview: previewOf(text), exitCode: r.exitCode }
       }

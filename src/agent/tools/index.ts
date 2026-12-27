@@ -24,10 +24,15 @@ export {
 export {
   runHiddenCommand,
   startBackgroundJob,
+  startBackgroundSubagentJob,
   checkBackgroundJob,
   killBackgroundJob,
   clearJobs,
   activeJobs,
+  listBackgroundTasks,
+  getBackgroundTask,
+  countRunningSubagentTasks,
+  subscribeBackgroundTasks,
   runCommandResultText,
 } from "./jobs.ts"
 export { diffLinesText, compactDiff } from "./diff.ts"
@@ -54,6 +59,10 @@ export type {
   McpBridge,
   ToolContext,
   RunCommandResult,
+  BackgroundTaskKind,
+  BackgroundTaskStatus,
+  BackgroundTaskInfo,
+  BackgroundTaskEvent,
   JobReport,
   DiffLine,
   FilePlan,

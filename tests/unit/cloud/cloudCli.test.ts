@@ -1210,6 +1210,8 @@ describe("cloud config profile pull", () => {
       expect(parseConnectorConfigProfile(profile)).toBeNull()
     }
     expect(parseConnectorConfigProfile(valid)).toEqual(valid)
+    const withTasks = { ...valid, deniedFeatures: ["chat.tasks", "daemon.update"] as Array<"chat.tasks" | "daemon.update"> }
+    expect(parseConnectorConfigProfile(withTasks)).toEqual(withTasks)
   })
 
   test("a bad response is reported as a failed pull, never as an empty profile", async () => {

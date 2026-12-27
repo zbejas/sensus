@@ -35,9 +35,13 @@ import {
   resolveToolPath,
   runHiddenCommand,
   startBackgroundJob,
+  startBackgroundSubagentJob,
   checkBackgroundJob,
   killBackgroundJob,
   clearJobs,
+  activeJobs,
+  listBackgroundTasks,
+  subscribeBackgroundTasks,
   suggestAllowPrefix,
   TOOL_SPECS,
   toolApprovalDetail,
@@ -297,6 +301,82 @@ describe("hidden shell (shell_background)", () => {
     expect((await checkBackgroundJob(b)).ok).toBe(true)
     clearJobs()
   }, 8000)
+
+  test("foreground detach promotes a running command to a background job and notifies on completion", async () => {
+    const events: Array<{ id: number; output: string }> = []
+    const unsub = subscribeBackgroundTasks((ev) => {
+      if (ev.task.owner === "detach-test") events.push({ id: ev.task.id, output: ev.output })
+    })
+    try {
+      let handle: { detach: () => number | null; command: string } | null = null
+      const running = runHiddenCommand({
+        command: "echo detach-start; sleep 0.4; echo detach-end",
+        cwd: dir,
+        owner: "detach-test",
+        onForeground: (h) => {
+          handle = h
+        },
+      })
+      await Bun.sleep(120)
+      expect(handle).not.toBeNull()
+      const jobId = handle!.detach()
+      expect(typeof jobId).toBe("number")
+      if (jobId === null) throw new Error("detach returned no job id")
+      const res = await running
+      expect(res.detached).toBe(true)
+      expect(res.jobId).toBe(jobId)
+      expect(activeJobs("detach-test").some((j) => j.id === jobId)).toBe(true)
+      const report = await checkBackgroundJob(jobId, { wait: true, timeoutS: 5 })
+      expect(report.ok).toBe(true)
+      expect(report.running).toBe(false)
+      expect(report.output ?? "").toContain("detach-end")
+      await Bun.sleep(80)
+      expect(events.some((e) => e.id === jobId && e.output.includes("detach-end"))).toBe(true)
+    } finally {
+      unsub()
+      clearJobs("detach-test")
+    }
+  }, 10000)
+
+  test("background subagent tasks cap their result buffer and are listed/killed by owner", async () => {
+    try {
+      const id = startBackgroundSubagentJob({
+        owner: "sub-test",
+        agent: "scout",
+        description: "noisy research",
+        run: async () => "x".repeat(400_000),
+      })
+      const report = await checkBackgroundJob(id, { wait: true, timeoutS: 5000 })
+      expect(report.ok).toBe(true)
+      expect(report.running).toBe(false)
+      expect(report.output?.length ?? 0).toBeLessThan(300_000)
+      expect(report.output ?? "").toContain("trimmed")
+      const listed = listBackgroundTasks("sub-test")
+      expect(listed.some((t) => t.id === id && t.kind === "subagent" && t.status === "done")).toBe(true)
+      expect(listBackgroundTasks("other-owner").some((t) => t.id === id)).toBe(false)
+      // Kill aborts a running child task and removes it.
+      let aborted = false
+      const long = startBackgroundSubagentJob({
+        owner: "sub-test",
+        agent: "scout",
+        description: "long task",
+        run: (signal) =>
+          new Promise<string>((resolve) => {
+            signal.addEventListener("abort", () => {
+              aborted = true
+              resolve("stopped")
+            })
+          }),
+      })
+      await Bun.sleep(50)
+      expect(killBackgroundJob(long).ok).toBe(true)
+      await Bun.sleep(50)
+      expect(aborted).toBe(true)
+      expect((await checkBackgroundJob(long)).ok).toBe(false)
+    } finally {
+      clearJobs("sub-test")
+    }
+  }, 10000)
 
   test("reaping the oldest job kills it — no orphan runs on with no id left to stop it", async () => {
     const pidFile = join(dir, "reaped.pid")
@@ -1173,6 +1253,7 @@ describe("tool specs + args", () => {
       "get_scrollback",
       "view_image",
       "ask_user",
+      "subagent",
       "memory",
       "host_scan",
       "session_search",

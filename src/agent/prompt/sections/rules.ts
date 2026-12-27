@@ -42,6 +42,20 @@ export const rulesSection = section("rules", 500, ({ facts, has }) => {
         "into the user's terminal.",
     )
   }
+  if (has("shell_background")) {
+    lines.push(
+      "- shell_background can start a long command detached with background: true (or the user can press Ctrl+B while a foreground command runs). " +
+        "It returns a job id immediately and its completion arrives automatically as a <background-result> message — do not poll while other work is available; " +
+        "you can still poll with job: <id> or stop it with job: <id>, kill: true.",
+    )
+  }
+  if (has("subagent")) {
+    lines.push(
+      "- subagent starts a read-only background child agent with fresh context. Use it to parallelize independent research (several subagent calls in one turn run together); " +
+        "each returns a task id immediately and its final answer arrives as a <background-result> message. Only readonly agents can be spawned; " +
+        "check the result and act on it, or cancel one with task: <id>, kill: true.",
+    )
+  }
   if (has("shell_background") || has("shell_session")) {
     const sudoHint =
       facts.agent.sudoPrompt === "popup"

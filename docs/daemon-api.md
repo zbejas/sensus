@@ -389,7 +389,8 @@ failure is an error `res`, never a dropped socket or a crashed daemon. Error
 codes: `invalid_json`, `invalid_request`, `unknown_op`, `shell_not_found`,
 `controller_taken`, `not_controller`, `not_attached`, `upgrade_failed`,
 `chats_unavailable`, `chat_not_found`, `shell_taken`, `no_pending_approval`,
-`no_sudo_request`.
+`no_sudo_request`, `no_running_foreground_command`, `command_already_finished`,
+`task_not_found`.
 `chat.setModel`/`setAgent`/`setEffort`/`setApproval`/`setMcp`/`trust*` are the
 P4c-iii remote controls (thin wrappers over the engine's session setters, so a
 client never widens trust itself); `chat.planAnswer` commits an approval-batch
@@ -551,6 +552,8 @@ and lists it after chats with content, and a lone pane is re-attached silently
 | `chat.trustAdd` | `{ chatId, tool, prefix }` | `{ ok: true }` |
 | `chat.trustRevoke` | `{ chatId, tool, prefix }` | `{ ok: true }` |
 | `chat.trustRevokeAll` | `{ chatId }` | `{ ok: true }` |
+| `chat.background` | `{ chatId }` | `{ ok: true, jobId }` - promote the newest running foreground hidden-shell call to a background job (Ctrl+B / "Move to background"); errors `no_running_foreground_command`, `command_already_finished` |
+| `chat.taskKill` | `{ chatId, taskId }` | `{ ok: true }` - kill one of this chat's background shell jobs or subagent tasks; errors `task_not_found`, `invalid_request` |
 | `chat.planAnswer` | `{ chatId, messageId, decisions: [{ callId, accept }] }` | `{ ok: true }` |
 | `approvals.answer` | `{ chatId, callId, action: "accept"\|"reject", addPrefix?, addToSession?, trust? }` | `{ ok: true }` |
 | `sudo.answer` | `{ chatId, requestId, password }` | `{ ok: true }` |
@@ -570,7 +573,7 @@ in-process engine. `ChatMeta` (verbatim shape):
   contextLimit, contextUsed, cacheRead, contextBreakdown,
   agentName, agentDef,
   approval, trustPatterns, noTools,
-  isWorking, compacting, activeJobCount, streamingSince, busyPending,
+  isWorking, compacting, activeJobCount, backgroundTasks, streamingSince, busyPending,
   mcpEnabled, mcpStatusFacts,
   sessionTitle
 }
@@ -581,6 +584,9 @@ in-process engine. `ChatMeta` (verbatim shape):
 - `modelMeta` is the models.dev metadata merged with the endpoint override.
 - `contextBreakdown` is the full `ContextBreakdown` snapshot (context
   inspector).
+- `backgroundTasks` is a bounded (max 20) owner-stripped list of background shell jobs and
+  read-only subagent tasks (`{ id, kind, title, status, startedAt, finishedAt?, exitCode?,
+  agent?, description? }`); `activeJobCount` is the live count.
 - Local display preferences (animations, card style, thinking/tool details,
   drafts, editor/slash state) are deliberately absent — they are client-owned.
 
@@ -613,7 +619,7 @@ throws and a gone shell yields no block.
 | Event | Payload |
 |---|---|
 | `chat.state` | `{ chatId, state }` — on `open`/`attach` and when the list is replaced (`/clear`, resume) |
-| `chat.meta` | `{ chatId, meta }` — the engine-derived readouts changed (P4c-ii); carries a title change (the engine `title` event) and any `open`/`send`/`abort`/… mutation |
+| `chat.meta` | `{ chatId, meta }` — the engine-derived readouts changed (P4c-ii); carries a title change (the engine `title` event), background-task list changes (`background-tasks` engine event), and any `open`/`send`/`abort`/… mutation |
 | `chat.message` | `{ chatId, message }` — a message was added or patched (tool status/output/exitCode, usage, plan) |
 | `chat.delta` | `{ chatId, messageId, kind: "content"\|"thinking", text }` — one streamed fragment |
 | `chat.status` | `{ chatId, status }` |

@@ -32,6 +32,7 @@ import {
   type AgentPane,
   type AgentDef,
   type ApprovalMode,
+  type BackgroundTaskInfo,
   type ChatEvent,
   type ChatHost,
   type ChatMessage,
@@ -134,8 +135,10 @@ export interface ChatMeta {
   isWorking: boolean
   /** A compaction is in progress. */
   compacting: boolean
-  /** Live background jobs started by this session. */
+  /** Live background jobs/tasks started by this session. */
   activeJobCount: number
+  /** Bounded background-task summaries (running + recently finished). */
+  backgroundTasks: BackgroundTaskInfo[]
   /** Epoch ms the current generation started (0 when idle). */
   streamingSince: number
   /** Pending steer/queue counts while a turn streams. */
@@ -542,6 +545,41 @@ export class ChatRegistry {
     return { ok: true, result: { ok: true } }
   }
 
+  /** Move the chat's newest running foreground hidden-shell call to the
+   * background (Ctrl+B / cloud task action). */
+  background(chatId: string): ChatOpResult<{ ok: true; jobId?: number }> {
+    const record = this.records.get(chatId)
+    if (record === undefined) return { ok: false, error: "chat_not_found" }
+    let res: { ok: boolean; jobId?: number; error?: string }
+    try {
+      res = record.chat.detachForegroundShell()
+    } catch (e) {
+      log.debug("detachForegroundShell failed", { err: e, chatId })
+      return { ok: false, error: "background_failed" }
+    }
+    this.emitMeta(record)
+    if (!res.ok) return { ok: false, error: res.error ?? "no_running_foreground_command" }
+    return { ok: true, result: { ok: true, ...(res.jobId !== undefined ? { jobId: res.jobId } : {}) } }
+  }
+
+  /** Kill one of this chat's own background tasks (owner-checked in the engine). */
+  killTask(chatId: string, taskId: number): ChatOpResult<{ ok: true }> {
+    const record = this.records.get(chatId)
+    if (record === undefined) return { ok: false, error: "chat_not_found" }
+    if (!Number.isInteger(taskId) || taskId <= 0) return { ok: false, error: "invalid_request" }
+    let res: { ok: boolean; error?: string }
+    try {
+      res = record.chat.killBackgroundTask(taskId)
+    } catch (e) {
+      log.debug("killBackgroundTask failed", { err: e, chatId, taskId })
+      return { ok: false, error: "kill_failed" }
+    }
+    this.emitMeta(record)
+    if (!res.ok) return { ok: false, error: res.error ?? "task_not_found" }
+    log.info("background task killed", { chatId, taskId })
+    return { ok: true, result: { ok: true } }
+  }
+
   /** Manual compaction (the engine's `/compact` path). */
   compact(chatId: string): ChatOpResult<{ ok: true }> {
     const record = this.records.get(chatId)
@@ -794,6 +832,9 @@ export class ChatRegistry {
     for (const record of this.records.values()) {
       if (this.isBlocked(record)) return true
       if (record.chat.accessors.status() === "streaming") return true
+      // A running background job/subagent task needs the daemon alive to
+      // deliver its completion wakeup.
+      if (record.chat.activeJobCount() > 0) return true
     }
     return false
   }
@@ -980,6 +1021,7 @@ export class ChatRegistry {
       chat.isWorking(),
       acc.compacting(),
       chat.activeJobCount(),
+      chat.backgroundTasks(),
       acc.streamingSince(),
       acc.busyPending(),
       acc.mcpEnabled(),
@@ -1025,6 +1067,7 @@ export class ChatRegistry {
         isWorking: chat.isWorking(),
         compacting: acc.compacting(),
         activeJobCount: chat.activeJobCount(),
+        backgroundTasks: chat.backgroundTasks(),
         streamingSince: acc.streamingSince(),
         busyPending: acc.busyPending(),
         mcpEnabled: acc.mcpEnabled(),

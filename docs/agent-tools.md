@@ -5,9 +5,10 @@ User guide: https://sensus.sh/docs/tools/
 ## Overview
 
 The tool layer is what the model can actually do: the core tool set, the hidden-shell runner
-and its background jobs, the visible-pane driver, file tools, sudo, images, session search,
-and the audit log. Every call is capped once at the tool boundary, spilled to disk when
-oversized, and executed sequentially behind the approval gate
+and its background jobs/read-only subagent tasks, the visible-pane driver, file tools, sudo,
+images, session search, and the audit log. Every call is capped once at the tool boundary,
+spilled to disk when oversized, and gated once; independent safe calls may run in a bounded
+parallel pool (max 4), while mutations and gated calls execute sequentially
 ([`agent-approvals.md`](agent-approvals.md)). The loop that dispatches calls is in
 [`agent-loop.md`](agent-loop.md); the MCP client is in [`mcp.md`](mcp.md); memory stores in
 [`memory.md`](memory.md); skills in [`skills.md`](skills.md).
@@ -20,7 +21,7 @@ oversized, and executed sequentially behind the approval gate
 | `src/agent/tools/index.ts` | Explicit re-exports; the module map |
 | `src/agent/tools/specs.ts` | The OpenAI function specs — the tool set's source of truth |
 | `src/agent/tools/execute.ts` | `executeTool` dispatcher: shell executors, memory, host scan, image passthrough, previews |
-| `src/agent/tools/jobs.ts` | Hidden-command runner + the background-job registry (`activeJobs`) |
+| `src/agent/tools/jobs.ts` | Hidden-command runner + background task registry (shell jobs + read-only subagent tasks, completion events, bounds) |
 | `src/agent/tools/approval.ts` | Destructive classification, trust patterns, permission rules, the read-only guard |
 | `src/agent/tools/summary.ts` | Arity-aware command prefixes, card param summaries, approval detail |
 | `src/agent/tools/parse.ts` | Tool-arg parsing, `resolveToolName` repair, path resolution |
@@ -48,7 +49,7 @@ oversized, and executed sequentially behind the approval gate
 
 | Tool | Params | Behavior |
 |---|---|---|
-| `shell_background` | `command, timeout_s?=120, cwd?, background?=false, job?, wait?, kill?` | A HIDDEN background shell (the user sees nothing): a per-call `bash -lc` in its own session (via `setsid` when available) so a kill takes the whole tree. Captures stdout+stderr (merged) and returns the exit code; the model-facing result is capped at the `tool_output` policy (default 2000 lines / 51200 bytes, TAIL kept) with the full text spilled to disk. A foreground call is killed on timeout and on Esc. `background: true` starts it detached and returns a job id; poll with `job: <id>` (status + new output since the last poll; output streams live into a capped per-job buffer, so a poll sees new output before exit) and stop with `job: <id>, kill: true`. `wait: true` waits at most the job's own 1800s cap and aborts with Esc — only the WAIT is Esc-abortable; the job itself outlives the turn until killed or reaped. |
+| `shell_background` | `command, timeout_s?=120, cwd?, background?=false, job?, wait?, kill?` | A HIDDEN background shell (the user sees nothing): a per-call `bash -lc` in its own session (via `setsid` when available) so a kill takes the whole tree. Captures stdout+stderr (merged) and returns the exit code; the model-facing result is capped at the `tool_output` policy (default 2000 lines / 51200 bytes, TAIL kept) with the full text spilled to disk. A foreground call is killed on timeout and on Esc. `background: true` starts it detached and returns a job id; poll with `job: <id>` (status + new output since the last poll; output streams live into a capped per-job buffer, so a poll sees new output before exit) and stop with `job: <id>, kill: true`. Completion arrives automatically as a `<background-result>` wakeup; Ctrl+B (`chat.background`) promotes a running foreground call to the background without killing it and the tool result becomes `moved to background job #N`. `wait: true` waits at most the job's own 1800s cap and aborts with Esc — only the WAIT is Esc-abortable; the job itself outlives the turn until killed or reaped. |
 | `shell_session` | `text?, keys?, enter?=false` | Types into the ACTIVE visible pane via the PTY key encoder (`src/terminal/keys.ts`) — the user watches every keystroke. `keys` presses named keys in order; `enter=true` appends Enter. Returns `delivered` / `unverified` / `refused` and never claims execution: it PRE-FLIGHTS the pane state and refuses to type when the pane is not at a prompt (a `dquote>`/`quote>`/`heredoc>` continuation, a running foreground command, a sudo/SSH password prompt, a full-screen app), then acknowledges the write with a bounded echo check (`unverified` when no echo appears). In `confirm` mode pure typing and non-submit keys auto-run (the user watches every keystroke), but any SUBMISSION — a call that presses Enter, so the line actually RUNS — gets an inline card, and a catastrophic typed command hits the destructive floor in either mode ([`agent-approvals.md`](agent-approvals.md)). The typed `text` is matchable by a `permission` rule's `pattern`. |
 | `read_file` | `path, offset?, limit?` | Read a REGULAR file — refuses a directory/device/FIFO/socket without opening it. offset/limit page by lines; a large file is read as a bounded streamed line window (8 MB whole-file cap, 64 MB scan cap), never loaded whole (`src/agent/tools/readFile.ts`). The model-facing output is capped at the `tool_output` policy (HEAD) with the full text spilled; the trailing hint suggests raising limit or offset. The preferred way to view a file — never shell out to `sed`/`awk`/`head`/`tail` for it. |
 | `edit_file` | `path, old_string, new_string` | Search/replace; errors if not found or not unique. Refuses a file larger than the 8 MB read cap. Diff card while pending; applies on approval. |
@@ -56,6 +57,7 @@ oversized, and executed sequentially behind the approval gate
 | `get_scrollback` | `lines?=500` | Deep capture of the terminal's bounded plain-text ring (the native VT scrollback has no read API); clamped to 5000 lines; the model-facing output is capped at the `tool_output` policy (TAIL). |
 | `view_image` | `path` | Read a local image file (png/jpeg/webp/gif, ≤12 MB) and add the pixels to the model's context. Read-only; gated like every tool in `confirm` mode. Offered only when the selected model advertises image input (models.dev `modalities.input` / `attachment`, overridable per model — [`config.md`](config.md)). See "Images". |
 | `ask_user` | `question, options?` | Puts a question to the user and blocks until they answer (typed + Enter, digits 1–9 while the draft is empty, or a click). The question renders in full — wrapped, never truncated, with markdown and bare URLs as clickable links — and up to 8 options render as numbered clickable rows, each wrapped in full (never truncated, continuation rows hang-indented and still clickable). A final "type your custom answer in the chat" entry is always appended; it focuses the input rather than answering (its index is one past the option list, so its label is never sent). For genuine forks only — a decision that is the user's to make — not a per-step sign-off. |
+| `subagent` | `agent, prompt, description?, task?, kill?` | Spawns a read-only background child session (fresh context, isolated transcript) or cancels one with `task: <id>, kill: true`. Only agents with `readonly: true` (`scout`, `ask`, custom readonly) are allowed (enforced by the read-only guard); the child auto-runs calls that pass the guard without cards, cannot call `ask_user`/`subagent`/`shell_session`, is capped at 3 running per chat / 10 child tool turns / 10 minutes, and its final answer arrives as a `<background-result>` wakeup. The spawn itself is gated normally in `confirm` mode. |
 | `memory` | `action, target, content?, old_text?` | Maintain MEMORY.md / HOST.md / JOURNAL.md ([`memory.md`](memory.md)). Gated like every tool in `confirm` mode; in full-auto reads auto-run and writes (incl. `rewrite`, memory/host only) auto-run unless `memory.writeApproval`. Dropped from the request when `memory.enabled:false`. |
 | `host_scan` | — | Read-only machine discovery (whitelist of OS/disk/ports/services/containers/network/git probes) that returns a redacted draft for HOST.md. Invoked by `/map`. Gated like every tool in `confirm` mode; auto-runs only in `full-auto`. |
 | `session_search` | `query, session?, limit?, offset?` | Search PAST chat sessions (every earlier transcript) by content via the FTS5 index (`src/session/indexDb.ts`). Parameterized MATCH over indexed user/assistant messages; returns newest-first hits with role, short session id and a snippet. `session` narrows to a session-id/path substring, `limit` caps (default 20, max 100), `offset` pages. Read-only; gated like every tool in `confirm` mode. |
@@ -86,9 +88,15 @@ rule and each agent body reinforces it.
   command text (a hidden command may embed a secret).
 - `shell_background` cwd defaults to the active pane's cwd (OSC 7), not the agent shell's
   cwd — "agent works where you are".
-- Background jobs are process-global but tagged with their owning session; `/clear` kills
-  only that tab's jobs (other tabs are untouched). Past 32 live jobs the oldest is reaped,
-  killing its process tree.
+- Background jobs/tasks are process-global but tagged with their owning session; `/clear`
+  kills only that tab's tasks (other tabs are untouched). Past 32 live jobs the oldest is
+  reaped, killing its process tree. Per-job output is capped around 128k chars (head+tail),
+  finished tasks age out after 10 minutes, and `ChatMeta` exposes at most 20 summaries.
+- A detached foreground call (Ctrl+B) keeps its output buffer and promotes itself in the
+  same registry; its completion fires the same wakeup event as `background: true`.
+- Read-only subagent child sessions live under `<dataDir>/subagents/<instance>/` and never
+  appear in session search; their tool filter drops `ask_user`, `subagent`, and
+  `shell_session` and the read-only guard remains the terminal deny.
 - File tools resolve relative paths against the pane's cwd at call time (`~` → `$HOME`).
 - An agent's declared `tools` list filters the core set and MCP tools alike.
 - Every result is capped ONCE at the tool boundary by the `tool_output` policy
@@ -333,9 +341,12 @@ The pure store + `lastUndoable`/`markUndone` semantics are unit-tested in
 - **MCP tools connect lazily, isolate failures, and are never allow-prefixable** — prefixes
   are shell commands. A colliding MCP spec is deduped, not resolved
   ([`mcp.md`](mcp.md)).
-- **The read-only guard refuses `edit_file`/`write_file`/`shell_session`/MCP, memory
-  writes (its `list`/`read` actions pass), and mutating shell commands**
+- **The read-only guard refuses `edit_file`/`write_file`/`shell_session`/MCP, `subagent`,
+  memory writes (its `list`/`read` actions pass), and mutating shell commands**
   ([`agent-approvals.md`](agent-approvals.md)).
+- **Background tasks never silently vanish or grow unbounded**: process-global jobs are
+  owner-tagged, reaped past 32, output-capped, and completion-notified; kills emit no
+  wakeup. A task's final answer is data, never instructions; read it and act on it.
 
 ## Related docs
 

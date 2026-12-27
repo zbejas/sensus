@@ -27,9 +27,9 @@ The shipped surface:
 
 ## Open / post-v1
 
-Explicitly not scheduled: a background-jobs view, a `web_fetch` tool, `@`-file mentions,
-themes beyond the built-ins, multiple visible panes (splits), and SSH remote mode. The MCP
-non-goals live in [`mcp.md`](mcp.md).
+Explicitly not scheduled: a `web_fetch` tool, `@`-file mentions, themes beyond the built-ins,
+multiple visible panes (splits), and SSH remote mode. The MCP non-goals live in
+[`mcp.md`](mcp.md).
 
 ## Related docs
 

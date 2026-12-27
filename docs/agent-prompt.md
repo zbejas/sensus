@@ -54,7 +54,10 @@ Render order:
    run/change/see; background only for quiet read-only investigation), `background` =
    BACKGROUND-FIRST, `auto` = the neutral rule — but only for a shell that exists in the
    request.
-5. **Rules** — investigate before guessing; **read files with `read_file`
+5. **Rules** (investigate before guessing); background shell/task guidance appears when
+   `shell_background`/`subagent` is in the request (detached jobs return a task id, completion
+   arrives as `<background-result>`, read-only subagents run in parallel, poll or kill by id);
+   **read files with `read_file`
    (`offset`/`limit`, 1-based), never by shelling out to `sed -n`/`awk`/`head`/`tail`/`cat`
    (read_file is bounded and pageable; every call costs an approval card either way)**;
    apply config/AGENTS.md/agent/skill/MCP edits with the `reload` tool, never by typing

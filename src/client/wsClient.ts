@@ -139,6 +139,8 @@ export interface DaemonOps {
   "chat.abort": { params: { chatId: string }; result: { ok: true } }
   "chat.compact": { params: { chatId: string }; result: { ok: true } }
   "chat.retry": { params: { chatId: string }; result: { ok: true } }
+  "chat.background": { params: { chatId: string }; result: { ok: true; jobId?: number } }
+  "chat.taskKill": { params: { chatId: string; taskId: number }; result: { ok: true } }
   "chat.setModel": { params: { chatId: string; model: string }; result: { ok: true } }
   "chat.setAgent": { params: { chatId: string; agent: string }; result: { ok: true } }
   "chat.setEffort": { params: { chatId: string; mode: string }; result: { ok: true } }

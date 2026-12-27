@@ -250,6 +250,10 @@ export function createWsEndpoint(deps: WsEndpointDeps): WsEndpoint {
       // and this event is what pushes the final `false` after a compaction.
       case "compacting":
         break
+      // Background task list changes ride `chat.meta` (the daemon recomputes
+      // meta on every non-delta event).
+      case "background-tasks":
+        break
       case "plan":
         sendToChat(chatId, "chat.plan", { message: event.message })
         break
@@ -706,6 +710,25 @@ export function createWsEndpoint(deps: WsEndpointDeps): WsEndpoint {
         const chatId = asString(params["chatId"])
         if (chatId === null) return invalid()
         const res = op === "chat.abort" ? chats.abort(chatId) : op === "chat.compact" ? chats.compact(chatId) : chats.retry(chatId)
+        return res.ok ? { ok: true, result: res.result } : res
+      }
+
+      case "chat.background": {
+        const chats = deps.chats
+        if (chats === undefined) return { ok: false, error: "chats_unavailable" }
+        const chatId = asString(params["chatId"])
+        if (chatId === null) return invalid()
+        const res = chats.background(chatId)
+        return res.ok ? { ok: true, result: res.result } : res
+      }
+
+      case "chat.taskKill": {
+        const chats = deps.chats
+        if (chats === undefined) return { ok: false, error: "chats_unavailable" }
+        const chatId = asString(params["chatId"])
+        const taskId = asPositiveInt(params["taskId"])
+        if (chatId === null || taskId === null) return invalid()
+        const res = chats.killTask(chatId, taskId)
         return res.ok ? { ok: true, result: res.result } : res
       }
 

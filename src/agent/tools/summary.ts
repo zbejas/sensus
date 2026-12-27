@@ -209,6 +209,15 @@ export function toolParamsSummary(name: string, args: Record<string, unknown>): 
       // The question renders in full on the card body — a params peek would
       // duplicate it (truncated) in the header.
       return ""
+    case "subagent": {
+      const task = args["task"]
+      if (typeof task === "number" && Number.isFinite(task)) {
+        return args["kill"] === true ? `kill task #${Math.floor(task)}` : `task #${Math.floor(task)}`
+      }
+      const agent = str("agent")
+      const desc = str("description")
+      return [agent, desc].filter((s) => s.length > 0).join(" · ") || str("prompt")
+    }
     case "memory":
       return `${str("action")} ${str("target")}`
     case "host_scan":

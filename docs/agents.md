@@ -41,8 +41,8 @@ Frontmatter fields (parser is hand-rolled — `key: value`, `key: [a, b]` inline
 - `description`: one line shown in the picker and `/status`.
 - `tools`: the agent's allowed core tool names (`shell_background`, `shell_session`,
   `read_file`, `edit_file`, `write_file`, `get_scrollback`, `view_image`, `ask_user`,
-  `memory`, `host_scan`, `session_search`, `session_list`, `session_view`, `skills_list`,
-  `skill_view`, `reload`). Absent, empty, or
+  `subagent`, `memory`, `host_scan`, `session_search`, `session_list`, `session_view`,
+  `skills_list`, `skill_view`, `reload`). Absent, empty, or
   `["*"]` = all. When a list is declared, MCP tools (`mcp__*`) are filtered by it too.
 - `skills`: the agent's allowed skill names (docs/skills.md). Absent, empty, or `["*"]` =
   all; a declared list limits both the prompt index and the skills tools.
@@ -62,8 +62,8 @@ Frontmatter fields (parser is hand-rolled — `key: value`, `key: [a, b]` inline
 - `readonly` (`true` | `false`, default `false`): the **read-only guard**. When `true`, the
   execution layer hard-denies every mutating call, independent of `tools` and impossible to
   override from the model side:
-  - `edit_file`, `write_file`, `shell_session`, and MCP tools (`mcp__*`) are denied outright
-    (and dropped from the request tool list);
+  - `edit_file`, `write_file`, `shell_session`, `subagent`, and MCP tools (`mcp__*`) are
+    denied outright (and dropped from the request tool list);
   - the `memory` tool is limited to the read actions `list`/`read` — a read-only researcher
     must still be able to read HOST.md and JOURNAL.md; every write action (`add`, `replace`,
     `remove`, `rewrite`) is denied;
@@ -103,7 +103,8 @@ and an empty agents directory falls back to copilot.
   economy and the ask-vs-act boundary live in the system prompt's sections
   ([`agent-prompt.md`](agent-prompt.md)), so a rewrite of one cannot drift from the others.
 - **scout** — the read-only researcher: `readonly: true`, `shell: background`,
-  `sudoPrompt: ask`; the guard enforces that at the tool layer.
+  `sudoPrompt: ask`; the guard enforces that at the tool layer. Non-readonly agents can
+  spawn it (and `ask`) as a background read-only subagent through the `subagent` tool.
 - **ask** — the read-only *answering* posture: `readonly: true`, `shell: background`,
   `sudoPrompt: ask`. Where scout explores and reports, ask answers the question that was
   asked and stops: answer first, evidence next to the claim, "I could not confirm" when it
@@ -114,6 +115,10 @@ and an empty agents directory falls back to copilot.
   config now falls back to copilot, and the same autonomous behavior is one `/yolo` away.
 
 ## Selection semantics
+
+An agent selection is still a posture for the tab, not a second process; the explicit
+`subagent` tool is the only way to launch a child session, and only `readonly` agents may
+be spawned (read-only agents themselves cannot nest).
 
 Picks are **per-session with a persisted default**: switching an agent (or a model) moves
 the current tab immediately and writes the pick to `config.json` so new sessions and

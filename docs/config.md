@@ -306,7 +306,7 @@ a rule object:
 
 | Key | Required | Meaning |
 |---|---|---|
-| `tool` | yes | a tool name (`shell_background`, `edit_file`, `read_file`, `write_file`, `view_image`, `mcp__*`, …) or `"*"` for any |
+| `tool` | yes | a tool name (`shell_background`, `edit_file`, `read_file`, `write_file`, `view_image`, `subagent`, `mcp__*`, …) or `"*"` for any |
 | `pattern` | no | a glob (`*` = any run, `?` = one char) matched against the shell command (`shell_background`), the typed text (`shell_session`), or the target path (`edit_file`/`write_file`/`read_file`/`view_image`); absent/omitted = match any |
 | `action` | yes | `"allow"` (skip the gate), `"ask"` (gate behind an approval card), or `"deny"` (never execute) |
 

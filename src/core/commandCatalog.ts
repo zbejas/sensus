@@ -89,6 +89,7 @@ export const COMMAND_CATALOG: readonly CommandDef[] = [
   { id: "copy-message", label: "Copy message", description: "copy the newest message (or the selection)", category: "chat", action: "copy-message" },
   { id: "revert-message", label: "Revert to message", description: "rewind the chat to the newest user turn", category: "chat", action: "revert-message" },
   { id: "send-code-block", label: "Send code block", description: "newest code block → visible terminal", category: "chat", action: "send-code-block" },
+  { id: "background-command", label: "Move to background", description: "detach the running hidden command as a background job", category: "chat", action: "background-command" },
   { id: "compact-history", label: "Compact history", description: "summarize older messages to free context", category: "chat", slash: "/compact" },
   { id: "open-context", label: "Context inspector", description: "what occupies the model context window", category: "chat", slash: "/ctx" },
   { id: "show-help", label: "Show help", description: "command list in the chat", category: "help", slash: "/help" },

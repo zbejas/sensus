@@ -39,6 +39,19 @@ of a stack of separate cards. You can move through the lines, toggle individual 
 or reject the whole plan, or approve everything that is not dangerous. Dangerous lines are
 never included in "approve all"; each one still needs its own explicit approval.
 
+Independent safe calls (hidden-shell commands, reads, searches, skills, subagent spawns)
+can run in parallel after approval. Mutating, terminal-typing, question, and inline-gated
+calls stay sequential in order.
+
+## Background tasks and subagents
+
+Starting a read-only subagent through the `subagent` tool is an ordinary action and gets the
+usual approval card in confirm mode; a plan for several spawns goes through the same plan
+card. Once approved, the child session has no interactive cards, so only calls that pass the
+hard read-only guard run, and it cannot spawn more subagents or ask you questions. Its final
+answer arrives as an untrusted background result; any follow-up change it suggests still
+needs normal approval in the parent chat.
+
 ## Full-auto mode
 
 When you want the agent to work without stopping for each step, switch to **full-auto** with

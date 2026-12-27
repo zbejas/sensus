@@ -45,6 +45,17 @@
       "slash": null
     },
     {
+      "action": "background-command",
+      "keys": [
+        "ctrl+b"
+      ],
+      "label": "Move to background",
+      "description": "detach the running hidden command as a background job",
+      "category": "chat",
+      "categoryLabel": "Chat",
+      "slash": null
+    },
+    {
       "action": "paste-image",
       "keys": [
         "ctrl+shift+v",

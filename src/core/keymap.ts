@@ -27,6 +27,7 @@ export type KeyActionId =
   | "toggle-card-style"
   | "chat-bottom"
   | "toggle-chat-only"
+  | "background-command"
   // Keyboard parity for the mouse-only chat row actions (docs/keybindings.md
   // "Click targets"): `⧉ copy` on a message label, `↺ revert` on a user label,
   // and the whole-block send for a fenced code block (per-line click-to-paste
@@ -103,6 +104,10 @@ export const defaultKeymap: Record<KeyActionId, KeySpec> = {
   // free slot (Alt+End already jumps the chat to the newest message); the
   // Ctrl+P "Chat-only view" row is the touch/palette equivalent.
   "toggle-chat-only": { name: "home", meta: true },
+  // Move the running foreground hidden-shell command to the background (Ctrl+B,
+  // matching OpenCode/Claude Code muscle memory; steals readline backward-char
+  // only while chat is focused and a command is running).
+  "background-command": { name: "b", ctrl: true },
   // Keyboard parity for the mouse-only chat row affordances. Alt+B (bubble:
   // copy the newest message, or the current selection), Alt+R (revert/rewind
   // the newest user turn), Alt+S (send the newest fenced code block to the

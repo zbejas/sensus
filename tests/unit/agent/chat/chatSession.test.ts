@@ -11,7 +11,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { applyChatDisplayConfig, ChatSession, recordsToMessages, type ChatMessage } from "../../../../src/agent/chat/chatSession.ts"
@@ -145,6 +145,7 @@ afterAll(() => {
 interface Harness {
   chat: ChatSession
   provider: ScriptedProvider
+  subagentProvider: ScriptedProvider | null
   home: string
   file: SessionFile
   toasts: Array<{ message: string; level: ToastLevel }>
@@ -175,6 +176,8 @@ interface HarnessOpts {
   sessionId?: string
   approvalPolicy?: () => ApprovalPolicy | null
   eventSink?: () => EventSink | undefined
+  /** Scripted provider steps for read-only background subagent children. */
+  subagentSteps?: Step[]
 }
 
 function makeSession(steps: Step[], opts: HarnessOpts = {}): Harness {
@@ -190,6 +193,8 @@ function makeSession(steps: Step[], opts: HarnessOpts = {}): Harness {
   const file = SessionFile.create(join(home, "sessions", "inst", "tab-1.jsonl"), { endpoint: "main", model: "test-model" })
   const toasts: Array<{ message: string; level: ToastLevel }> = []
   const provider = new ScriptedProvider(steps, opts.usage ?? USAGE)
+  const subagentProvider = opts.subagentSteps !== undefined ? new ScriptedProvider(opts.subagentSteps, opts.usage ?? USAGE) : null
+  let subagentSeq = 0
   const chat = new ChatSession({
     getConfig: () => config,
     provider: () => provider,
@@ -209,6 +214,30 @@ function makeSession(steps: Step[], opts: HarnessOpts = {}): Harness {
     sessionId: opts.sessionId,
     approvalPolicy: opts.approvalPolicy,
     eventSink: opts.eventSink,
+    createSubagentChat:
+      subagentProvider === null
+        ? undefined
+        : (o) => {
+            subagentSeq++
+            const childFile = SessionFile.create(join(home, "sessions", "inst", `subagent-${subagentSeq}.jsonl`), {
+              endpoint: "main",
+              model: "test-model",
+            })
+            const child = new ChatSession({
+              getConfig: () => config,
+              provider: () => subagentProvider,
+              file: () => childFile,
+              rotateFile: () => childFile,
+              toast: () => {},
+              getInstructions: () => null,
+              readonlyAutoApprove: true,
+              sessionId: `sub-${subagentSeq}`,
+            })
+            child.setAgentSelection(o.agent)
+            child.setModelSelection(o.endpoint, o.model)
+            child.attachTerminal(o.terminal)
+            return child
+          },
   })
   chat.attachTerminal(() => ({
     pane: opts.pane ?? null,
@@ -218,7 +247,7 @@ function makeSession(steps: Step[], opts: HarnessOpts = {}): Harness {
     alternateOn: false,
     tailLines: ["PANE-TAIL-1", "", "", "PANE-TAIL-2"],
   }))
-  return { chat, provider, home, file, toasts, config }
+  return { chat, provider, subagentProvider, home, file, toasts, config }
 }
 
 type PaneStub = {
@@ -611,6 +640,247 @@ describe("ChatSession tool loop", () => {
     h.chat.handleInput("/clear")
     await until(() => h.chat.activeJobCount() === 0, 5000, "cleared jobs")
   }, 15000)
+
+  test("background shell completion wakes an idle chat with a background-result generation", async () => {
+    const h = makeSession([
+      { kind: "tool_calls", calls: [call("shell_background", { command: "sleep 0.4; echo BGDONE-OK", background: true }, "j1")] },
+      { kind: "stop", text: "started the background command" },
+      { kind: "stop", text: "notified reply" },
+    ])
+    const taskEvents: number[] = []
+    h.chat.subscribe((e) => {
+      if (e.kind === "background-tasks") taskEvents.push(e.tasks.length)
+    })
+    h.chat.handleInput("/yolo")
+    h.chat.handleInput("start it")
+    await until(
+      () => status(h) === "idle" && messages(h).some((m) => m.role === "assistant" && m.content.includes("started the background")),
+      5000,
+      "first turn",
+    )
+    await until(
+      () => messages(h).some((m) => m.role === "assistant" && m.content.includes("notified reply")),
+      8000,
+      "idle wake",
+    )
+    const wake = h.provider.requests.find((r) =>
+      r.messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("<background-result")),
+    )
+    expect(wake).toBeDefined()
+    const bgMsg = wake!.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("<background-result"),
+    )
+    expect(bgMsg?.content).toContain("kind=\"shell\"")
+    expect(bgMsg?.content).toContain("BGDONE-OK")
+    expect(messages(h).some((m) => m.role === "system" && m.content.includes("background task") && m.content.includes("finished"))).toBe(true)
+    expect(h.chat.activeJobCount()).toBe(0)
+    expect(h.chat.backgroundTasks().some((t) => t.kind === "shell" && t.status === "done")).toBe(true)
+    expect(taskEvents.length).toBeGreaterThan(0)
+  }, 15000)
+
+  test("background result finishing during an active turn is injected at the next loop boundary", async () => {
+    const h = makeSession([
+      { kind: "tool_calls", calls: [call("shell_background", { command: "sleep 0.15; echo ACTIVE-BG", background: true }, "bg1")] },
+      { kind: "tool_calls", calls: [call("shell_background", { command: "sleep 0.35", cwd: dir }, "fg1")] },
+      { kind: "stop", text: "saw active result" },
+    ])
+    h.chat.handleInput("/yolo")
+    h.chat.handleInput("go")
+    await until(
+      () => status(h) === "idle" && messages(h).some((m) => m.role === "assistant" && m.content.includes("saw active result")),
+      10000,
+      "active result turn",
+    )
+    expect(h.provider.requests.length).toBe(3)
+    const third = h.provider.requests[2]
+    expect(
+      third?.messages.some(
+        (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("ACTIVE-BG"),
+      ),
+    ).toBe(true)
+    expect(messages(h).some((m) => m.role === "system" && m.content.includes("ACTIVE-BG"))).toBe(true)
+    expect(h.chat.activeJobCount()).toBe(0)
+    await until(() => h.chat.backgroundTasks().some((t) => t.kind === "shell" && t.status === "done"), 3000, "task done meta")
+  }, 15000)
+
+  test("background completion on a keyless session still surfaces its system result", async () => {
+    const h = makeSession([
+      { kind: "tool_calls", calls: [call("shell_background", { command: "sleep 0.35; echo KEYLESS-BG", background: true }, "j1")] },
+      { kind: "stop", text: "started" },
+    ])
+    h.chat.handleInput("/yolo")
+    h.chat.handleInput("start")
+    await until(() => status(h) === "idle", 5000, "started turn")
+    h.config.endpoints["main"]!.apiKey = ""
+    await until(
+      () => messages(h).some((m) => m.role === "system" && m.content.includes("background task")),
+      8000,
+      "keyless wake",
+    )
+    expect(messages(h).some((m) => m.role === "error" && m.content.includes("no API key"))).toBe(true)
+    expect(status(h)).toBe("disabled")
+  }, 15000)
+
+  test("detaching a running foreground shell call (Ctrl+B) moves it to a background job", async () => {
+    const h = makeSession([
+      { kind: "tool_calls", calls: [call("shell_background", { command: "sleep 0.7; echo DETACHED-OK" }, "fg1")] },
+      { kind: "stop", text: "moved to background" },
+      { kind: "stop", text: "background done reply" },
+    ])
+    h.chat.handleInput("/yolo")
+    h.chat.handleInput("run slow")
+    await until(() => cards(h).some((m) => m.tool?.status === "running"), 5000, "running")
+    let res = h.chat.detachForegroundShell()
+    await until(() => {
+      if (!res.ok) res = h.chat.detachForegroundShell()
+      return res.ok
+    }, 5000, "detach")
+    expect(typeof res.jobId).toBe("number")
+    await until(
+      () => cards(h).some((m) => m.tool?.output?.includes(`job #${res.jobId}`)),
+      5000,
+      "detached result",
+    )
+    await until(
+      () => messages(h).some((m) => m.role === "assistant" && m.content.includes("background done reply")),
+      10000,
+      "background wake",
+    )
+    const detachedTool = h.provider.requests
+      .flatMap((r) => r.messages)
+      .find((m) => m.role === "tool" && m.toolName === "shell_background" && typeof m.content === "string" && m.content.includes("moved to background job"))
+    expect(detachedTool).toBeDefined()
+    expect(messages(h).some((m) => m.role === "system" && m.content.includes("background task"))).toBe(true)
+    const wake = h.provider.requests.find((r) =>
+      r.messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("DETACHED-OK")),
+    )
+    expect(wake).toBeDefined()
+    await until(() => h.chat.activeJobCount() === 0, 5000, "job settled")
+  }, 15000)
+
+  test("subagent spawns a read-only background child, auto-runs guarded reads, and reports back", async () => {
+    const h = makeSession(
+      [
+        {
+          kind: "tool_calls",
+          calls: [call("subagent", { agent: "scout", prompt: "investigate X", description: "research X" }, "sa")],
+        },
+        { kind: "stop", text: "spawned subagent" },
+        { kind: "stop", text: "got child report" },
+      ],
+      {
+        subagentSteps: [
+          {
+            kind: "tool_calls",
+            calls: [
+              call("shell_background", { command: "echo CHILD-TOOL-OK" }, "c1"),
+              call("write_file", { path: "child-write.txt", content: "no" }, "c2"),
+            ],
+          },
+          { kind: "stop", text: "CHILD-ANSWER-OK" },
+        ],
+      },
+    )
+    h.chat.handleInput("go")
+    await until(() => h.chat.pendingApproval() !== null, 5000, "spawn gate")
+    expect(h.chat.pendingApproval()?.name).toBe("subagent")
+    h.chat.resolveCard(h.chat.pendingApproval()!.callId, "accept")
+    await until(
+      () => messages(h).some((m) => m.role === "assistant" && m.content.includes("got child report")),
+      12000,
+      "child report wake",
+    )
+    const card = cards(h).find((m) => m.tool?.name === "subagent")
+    expect(card?.tool?.status).toBe("done")
+    expect(card?.tool?.output).toContain("task #")
+    const spawnToolMsg = h.provider.requests
+      .flatMap((r) => r.messages)
+      .find((m) => m.role === "tool" && m.toolName === "subagent")
+    expect(spawnToolMsg?.content).toContain("started background subagent task")
+    expect(h.subagentProvider?.requests.length ?? 0).toBeGreaterThanOrEqual(2)
+    const childResults = h.subagentProvider!.requests[1]?.messages.filter((m) => m.role === "tool") ?? []
+    expect(childResults.some((m) => m.content.includes("CHILD-TOOL-OK"))).toBe(true)
+    expect(childResults.some((m) => /denied|read-only/i.test(m.content))).toBe(true)
+    expect(existsSync(join(h.home, "child-write.txt"))).toBe(false)
+    const wake = h.provider.requests.find((r) =>
+      r.messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("<background-result")),
+    )
+    expect(wake).toBeDefined()
+    expect(
+      wake!.messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("CHILD-ANSWER-OK")),
+    ).toBe(true)
+    expect(
+      messages(h).some((m) => m.role === "system" && m.content.includes("background task") && m.content.includes("research X")),
+    ).toBe(true)
+    expect(h.chat.backgroundTasks().find((t) => t.kind === "subagent")?.status).toBe("done")
+  }, 15000)
+
+  test("background subagents are capped per session and parallelize independent spawns", async () => {
+    const gates: Array<Promise<void>> = []
+    const resolvers: Array<() => void> = []
+    for (let i = 0; i < 3; i++) {
+      gates.push(
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+      )
+    }
+    const h = makeSession(
+      [
+        {
+          kind: "tool_calls",
+          calls: [
+            call("subagent", { agent: "scout", prompt: "task 1", description: "one" }, "s1"),
+            call("subagent", { agent: "scout", prompt: "task 2", description: "two" }, "s2"),
+            call("subagent", { agent: "scout", prompt: "task 3", description: "three" }, "s3"),
+            call("subagent", { agent: "scout", prompt: "task 4", description: "four" }, "s4"),
+          ],
+        },
+        { kind: "stop", text: "spawned" },
+        { kind: "stop", text: "got batch" },
+      ],
+      {
+        subagentSteps: [
+          { kind: "stop", text: "child 1", gate: gates[0] },
+          { kind: "stop", text: "child 2", gate: gates[1] },
+          { kind: "stop", text: "child 3", gate: gates[2] },
+        ],
+      },
+    )
+    h.chat.handleInput("/yolo")
+    h.chat.handleInput("fan out")
+    await until(() => status(h) === "idle", 8000, "spawned turn idle")
+    const spawnCards = cards(h).filter((m) => m.tool?.name === "subagent")
+    expect(spawnCards.filter((m) => m.tool?.status === "done")).toHaveLength(3)
+    const limited = spawnCards.find((m) => m.tool?.status === "error")
+    expect(limited?.tool?.output).toContain("subagent limit")
+    expect(h.chat.activeJobCount()).toBe(3)
+    for (const resolve of resolvers) resolve()
+    await until(
+      () => messages(h).some((m) => m.role === "assistant" && m.content.includes("got batch")),
+      12000,
+      "batch report",
+    )
+    await until(() => h.chat.activeJobCount() === 0, 5000, "children settled")
+    expect(h.chat.backgroundTasks().filter((t) => t.kind === "subagent" && t.status === "done")).toHaveLength(3)
+  }, 20000)
+
+  test("subagent refuses non-readonly agents", async () => {
+    const h = makeSession(
+      [
+        { kind: "tool_calls", calls: [call("subagent", { agent: "copilot", prompt: "x", description: "d" }, "s1")] },
+        { kind: "stop", text: "done" },
+      ],
+      { subagentSteps: [{ kind: "stop", text: "unused" }] },
+    )
+    h.chat.handleInput("/yolo")
+    h.chat.handleInput("try spawn")
+    await until(() => status(h) === "idle", 8000, "idle")
+    const card = cards(h).find((m) => m.tool?.name === "subagent")
+    expect(card?.tool?.status).toBe("error")
+    expect(card?.tool?.output).toContain("not read-only")
+    expect(h.subagentProvider?.requests.length ?? 0).toBe(0)
+  })
 
   test("permission deny rule blocks execution with no approval card and a policy message", async () => {
     const h = makeSession([
@@ -1037,24 +1307,32 @@ describe("ChatSession tool loop", () => {
     expect(done?.tool?.output?.toLowerCase()).toContain("not a cancellation")
   })
 
-  test("parallel tool calls execute SEQUENTIALLY and report results in call order", async () => {
+  test("independent tool calls execute in parallel (barrier) and report results in call order", async () => {
+    const a = join(dir, "PAR-A")
+    const b = join(dir, "PAR-B")
+    try { rmSync(a, { force: true }) } catch { /* ignore */ }
+    try { rmSync(b, { force: true }) } catch { /* ignore */ }
+    const waitFor = (marker: string) =>
+      `for i in $(seq 1 80); do test -f "${marker}" && break; sleep 0.05; done`
     const h = makeSession([
       {
         kind: "tool_calls",
         calls: [
-          call("shell_background", { command: "sleep 0.2; touch SEQ-MARK; echo first-done", cwd: dir }, "call_1"),
-          call("shell_background", { command: "test -f SEQ-MARK && echo seq-ok || echo parallel-race", cwd: dir }, "call_2"),
+          call("shell_background", { command: `touch "${a}"; ${waitFor(b)}; test -f "${b}" && echo parallel-ok || echo sequential-only; echo first-done`, cwd: dir }, "call_1"),
+          call("shell_background", { command: `touch "${b}"; ${waitFor(a)}; test -f "${a}" && echo parallel-ok || echo sequential-only; echo second-done`, cwd: dir }, "call_2"),
         ],
       },
       { kind: "stop", text: "both done" },
     ])
     h.chat.handleInput("/yolo")
     h.chat.handleInput("run both")
-    await until(() => status(h) === "idle", 8000, "idle")
+    await until(() => status(h) === "idle", 12000, "idle")
     const cardsNow = cards(h)
     expect(cardsNow).toHaveLength(2)
+    expect(cardsNow[0]?.tool?.output).toContain("parallel-ok")
     expect(cardsNow[0]?.tool?.output).toContain("first-done")
-    expect(cardsNow[1]?.tool?.output).toContain("seq-ok")
+    expect(cardsNow[1]?.tool?.output).toContain("parallel-ok")
+    expect(cardsNow[1]?.tool?.output).toContain("second-done")
     // The follow-up request's tool results keep the call order.
     const toolMsgs = h.provider.requests[1]?.messages.filter((m) => m.role === "tool") ?? []
     expect(toolMsgs[0]?.toolCallId).toBe("call_1")

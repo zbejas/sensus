@@ -369,6 +369,7 @@ export const READONLY_DENIED_TOOLS: ReadonlySet<string> = new Set([
   "edit_file",
   "write_file",
   "shell_session",
+  "subagent",
 ])
 
 /** The only memory actions a read-only agent may run (docs/memory.md). */

@@ -647,6 +647,33 @@ export class RemoteChat {
     return this.meta()?.activeJobCount ?? 0
   }
 
+  /** Bounded background-task summaries mirrored from ChatMeta. */
+  backgroundTasks(): ChatMeta["backgroundTasks"] {
+    return this.meta()?.backgroundTasks ?? []
+  }
+
+  /** Move the newest running foreground shell call to the background (Ctrl+B). */
+  backgroundForegroundShell(): boolean {
+    try {
+      void this.ws.request("chat.background", { chatId: this.chatId }).catch((e: unknown) => this.report(e))
+      return true
+    } catch (e) {
+      this.report(e)
+      return false
+    }
+  }
+
+  /** Kill one of this chat's background tasks. */
+  killBackgroundTask(taskId: number): boolean {
+    try {
+      void this.ws.request("chat.taskKill", { chatId: this.chatId, taskId }).catch((e: unknown) => this.report(e))
+      return true
+    } catch (e) {
+      this.report(e)
+      return false
+    }
+  }
+
   mcpStatusFacts(): ChatMeta["mcpStatusFacts"] {
     return this.meta()?.mcpStatusFacts ?? []
   }

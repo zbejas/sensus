@@ -18,7 +18,9 @@ The agent has two very different places to run commands, and the difference matt
   the output comes back to the chat. This is where the agent investigates state and does work
   you delegated: checks, builds, long jobs. A long command can be started in the background
   and keep running after the turn ends; the status bar shows how many jobs are still alive,
-  and you can ask about or stop one later.
+  and you can ask about or stop one later. A running command can be detached to the
+  background with `Ctrl+B` (or the palette's "Move to background") without killing it. When a
+  background job or task finishes, the agent is woken automatically with its result.
 - **`shell_session` is your visible terminal.** The agent types into the pane you are looking
   at, special keys included, so you watch every keystroke. Typing runs free; the moment a line
   would actually run (Enter) is confirmed. If your shell is busy, mid-prompt, or inside a
@@ -26,6 +28,25 @@ The agent has two very different places to run commands, and the difference matt
 
 Ask for something in your terminal ("run it in my terminal", "show me that") and the agent
 uses `shell_session`. Work it should just get done goes through the hidden shell.
+
+## Background tasks and subagents
+
+Background work is tracked as bounded tasks:
+
+- **Background shell jobs** (`shell_background`) start detached and return a job id. Output
+  is capped so a chatty job cannot eat memory, and finished tasks age out. The agent can
+  poll or kill one with `job: <id>`, and you can stop any running task from the Cloud task
+  panel or with `Ctrl+B` detaching a running foreground command.
+- **Read-only subagents** (`subagent`) run a fresh child session in the background using an
+  agent marked `readonly` (such as **scout** or **ask**). Several independent spawns can run
+  in parallel. The spawn itself asks for approval in confirm mode; inside the child, only
+  calls that pass the read-only guard run, and the child cannot write files, type into your
+  terminal, ask you questions, or spawn further subagents. Its final answer arrives as an
+  untrusted background result.
+
+The agent can run independent safe tool calls (hidden-shell commands, reads, searches,
+skills, subagent spawns) in parallel, up to a small bound; mutating and gated calls still
+run in order. Results are always reported back in the order the calls were made.
 
 ## Files
 

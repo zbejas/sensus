@@ -21,7 +21,11 @@ export interface AuthPolicy {
   version: 1
   scopes: Scope[]
   startDaemon: boolean
-  /** Absolute directories a connector `terminal.open` may use as its cwd. */
+  /**
+   * Absolute directories a connector `terminal.open` may use as its cwd and
+   * the roots the read-only file ops (`file.list`/`file.read`/`file.grep`) may
+   * access. Empty means neither is allowed.
+   */
   allowedCwd: string[]
   maxStreams: number
   /**
@@ -29,6 +33,12 @@ export interface AuthPolicy {
    * is permanent (no trash) and also removes the transcript from search.
    */
   deleteTranscripts: boolean
+  /**
+   * Allow the typed read-only file ops over the cloud tunnel, scoped to
+   * `allowedCwd`. Off by default: the cloud can list, read, and search files
+   * under the allowed roots when this is on.
+   */
+  readFiles: boolean
   /**
    * Allow `daemon.update` over the cloud tunnel. Off by default: a
    * cloud-triggered update replaces the Sensus binary and restarts the
@@ -45,6 +55,7 @@ export function defaultPolicy(): AuthPolicy {
     allowedCwd: [],
     maxStreams: MAX_STREAMS,
     deleteTranscripts: false,
+    readFiles: false,
     updateDaemon: false,
   }
 }
@@ -82,9 +93,9 @@ export function normalizePolicy(value: unknown): AuthPolicy | null {
     startDaemon: value["startDaemon"] === true,
     allowedCwd: [...new Set(allowedCwd)],
     maxStreams: clampMaxStreams(value["maxStreams"]),
-    // Absent in older policy files: both destructive/host-changing opt-ins
-    // default OFF.
+    // Absent in older policy files: all opt-in flags default OFF.
     deleteTranscripts: value["deleteTranscripts"] === true,
+    readFiles: value["readFiles"] === true,
     updateDaemon: value["updateDaemon"] === true,
   }
 }

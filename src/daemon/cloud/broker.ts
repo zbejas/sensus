@@ -24,11 +24,15 @@
  */
 
 import { Buffer } from "node:buffer"
+import { closeSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync, type Dirent, type Stats } from "node:fs"
+import { homedir } from "node:os"
+import { basename, isAbsolute, join, resolve, sep } from "node:path"
 import { errorMessage, isRecord } from "../../core/util.ts"
 import { baseMediaType, detectImageMediaType, formatBytes, isImageMediaType } from "../../core/image.ts"
 import type { AuthPolicy } from "../../auth/policy.ts"
-import { isCwdAllowed } from "../../auth/policy.ts"
+import { isCwdAllowed, normalizeExistingPath } from "../../auth/policy.ts"
 import { hasScope } from "../../auth/scopes.ts"
+import { readTextWindow } from "../../agent/tools/readFile.ts"
 import type { DiscoveryResult } from "./discovery.ts"
 import { LocalDaemonClient, DaemonClientError, type DaemonFrame, type LocalDaemonLike } from "./daemonClient.ts"
 import type { DaemonFacts, Scope, StreamKind } from "./protocol.ts"
@@ -75,6 +79,32 @@ export const MEMORY_READ_MAX_BYTES = 64 * 1024
 export const MEMORY_READ_MAX_ENTRIES = 200
 /** `memory.write` content byte cap (rejected, never truncated). */
 export const MEMORY_WRITE_MAX_BYTES = 64 * 1024
+/** `file.read` bounds: default/max line window and returned content byte cap. */
+export const FILE_READ_DEFAULT_LIMIT = 500
+export const FILE_READ_MAX_LIMIT = 2000
+export const FILE_READ_MAX_BYTES = 256 * 1024
+/** Files above the small-file threshold stream; scan/retain work stays bounded. */
+export const FILE_READ_SMALL_FILE_MAX_BYTES = 1024 * 1024
+export const FILE_READ_MAX_SCAN_BYTES = 8 * 1024 * 1024
+export const FILE_READ_MAX_RETAINED_BYTES = 1024 * 1024
+/** `file.list` bounds: entry cap and maximum recursion depth. */
+export const FILE_LIST_MAX_ENTRIES = 500
+export const FILE_LIST_MAX_DEPTH = 3
+/** `file.grep` bounds: pattern length, match/file caps, file/scan size, line clip. */
+export const FILE_GREP_MAX_PATTERN_CHARS = 200
+export const FILE_GREP_DEFAULT_LIMIT = 100
+export const FILE_GREP_MAX_LIMIT = 200
+export const FILE_GREP_DEFAULT_MAX_FILES = 200
+export const FILE_GREP_MAX_FILES = 500
+export const FILE_GREP_MAX_FILE_BYTES = 1024 * 1024
+export const FILE_GREP_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+export const FILE_GREP_BINARY_SNIFF_BYTES = 8 * 1024
+export const FILE_GREP_MAX_LINE_CHARS = 300
+/** Regex matches only see a bounded line prefix; longer lines mark `truncated`. */
+export const FILE_GREP_REGEX_MAX_LINE_CHARS = 4096
+/** Independent traversal caps so directory trees cannot exhaust the daemon. */
+export const FILE_GREP_MAX_WALK_ENTRIES = 2000
+export const FILE_GREP_MAX_DEPTH = 32
 /**
  * Cloud chat image caps (protocol "chat"): the cloud upload route enforces the
  * same numbers. The tunnel frame cap is 4 MiB, so 2.5 MiB raw (≈3.5 MiB as
@@ -582,6 +612,14 @@ export class RelayBroker {
           "host updates are disabled in the local cloud policy; enable them on the host with `sensus cloud scopes --update on`",
       }
     }
+    if (spec.policyFlag === "readFiles" && this.opts.policy.readFiles !== true) {
+      return {
+        ok: false,
+        code: "files_read_disabled",
+        message:
+          "read-only file access is disabled in the local cloud policy; enable it with `sensus cloud scopes --read-files on` and set allowed roots with --allow-cwd",
+      }
+    }
     const p = isRecord(params) ? params : {}
 
     switch (op) {
@@ -842,6 +880,12 @@ export class RelayBroker {
         if (this.opts.events !== undefined) emitMemoryWrite(this.opts.events, result)
         return { ok: true, result: memoryResultBody(target, action, result) }
       }
+      case "file.list":
+        return fileList(this.opts.policy, p)
+      case "file.read":
+        return fileRead(this.opts.policy, p)
+      case "file.grep":
+        return fileGrep(this.opts.policy, p)
       default:
         // Unreachable: the op table above is the allowlist.
         return { ok: false, code: "unknown_op", message: op }
@@ -1544,6 +1588,608 @@ function memoryResultBody(target: MemoryTarget, action: string, result: MemoryRe
     ...(result.entries !== undefined ? { entries: result.entries } : {}),
     ...(result.usage !== undefined ? { usage: result.usage } : {}),
     ...(result.write !== undefined ? { write: result.write } : {}),
+  }
+}
+
+type FileErrorCode = "invalid_request" | "path_not_allowed" | "not_found" | "read_failed"
+
+interface FileOpFailure {
+  ok: false
+  code: FileErrorCode
+  message: string
+}
+
+interface FileListEntry {
+  path: string
+  name: string
+  type: "file" | "dir" | "symlink" | "other"
+  size?: number
+}
+
+interface FileGrepMatch {
+  path: string
+  line: number
+  text: string
+}
+
+function fileFailure(code: FileErrorCode, message: string): FileOpFailure {
+  return { ok: false, code, message }
+}
+
+function fileError(code: FileErrorCode, message: string): RpcOutcome {
+  return fileFailure(code, message)
+}
+
+function errnoCode(e: unknown): string | undefined {
+  return isRecord(e) && typeof e["code"] === "string" ? e["code"] : undefined
+}
+
+function parseFileInt(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  name: string,
+): { ok: true; value: number } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, value: fallback }
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return { ok: false, message: `${name} must be a finite number` }
+  }
+  return { ok: true, value: Math.min(max, Math.max(min, Math.floor(raw))) }
+}
+
+function fileRoots(policy: AuthPolicy): string[] {
+  const roots: string[] = []
+  const seen = new Set<string>()
+  for (const raw of policy.allowedCwd) {
+    if (typeof raw !== "string" || raw.length === 0) continue
+    const root = normalizeExistingPath(raw)
+    if (seen.has(root)) continue
+    seen.add(root)
+    roots.push(root)
+  }
+  return roots
+}
+
+function emptyFileRootsFailure(): FileOpFailure {
+  return fileFailure(
+    "path_not_allowed",
+    "no allowed roots are configured; set them with `sensus cloud scopes --allow-cwd <absolute paths>`",
+  )
+}
+
+/** True when canonical `target` equals `root` or is nested below it. */
+function isPathInside(root: string, target: string): boolean {
+  if (root.endsWith(sep)) return target.startsWith(root)
+  return target === root || target.startsWith(root + sep)
+}
+
+type FileTargetResult = { ok: true; path: string; roots: string[] } | FileOpFailure
+
+/**
+ * Resolve one cloud-supplied path to a canonical realpath inside an allowed
+ * root. Rejects NULs, relative paths with ambiguous roots, and symlink
+ * escapes (containment is checked after `realpath`).
+ */
+function resolveFileTarget(policy: AuthPolicy, rawPath: string): FileTargetResult {
+  if (rawPath.length === 0) return fileFailure("invalid_request", "path must not be empty")
+  if (rawPath.includes("\0")) return fileFailure("invalid_request", "path contains a NUL byte")
+  const roots = fileRoots(policy)
+  if (roots.length === 0) return emptyFileRootsFailure()
+  let expanded = rawPath
+  if (expanded === "~") expanded = homedir()
+  else if (expanded.startsWith("~/")) expanded = join(homedir(), expanded.slice(2))
+  let candidate: string
+  if (isAbsolute(expanded)) {
+    candidate = resolve(expanded)
+  } else {
+    if (roots.length !== 1) {
+      return fileFailure(
+        "path_not_allowed",
+        "relative paths are only allowed when the host policy has exactly one allowed root; pass an absolute path",
+      )
+    }
+    const root = roots[0]
+    if (root === undefined) return emptyFileRootsFailure()
+    candidate = resolve(root, expanded)
+  }
+  let canonical: string
+  try {
+    canonical = realpathSync(candidate)
+  } catch (e) {
+    const code = errnoCode(e)
+    if (code === "ENOENT" || code === "ENOTDIR") return fileFailure("not_found", "path not found")
+    if (code === "ELOOP") return fileFailure("path_not_allowed", "path could not be resolved inside the allowed roots")
+    return fileFailure("read_failed", `cannot resolve path: ${errorMessage(e)}`)
+  }
+  if (!roots.some((root) => isPathInside(root, canonical))) {
+    return fileFailure("path_not_allowed", "path is outside the allowed roots")
+  }
+  return { ok: true, path: canonical, roots }
+}
+
+function statFileTarget(canonical: string): { ok: true; stat: Stats } | FileOpFailure {
+  try {
+    return { ok: true, stat: statSync(canonical) }
+  } catch (e) {
+    const code = errnoCode(e)
+    if (code === "ENOENT" || code === "ENOTDIR") return fileFailure("not_found", "path not found")
+    return fileFailure("read_failed", `cannot stat path: ${errorMessage(e)}`)
+  }
+}
+
+/** `file.read`: bounded 1-based line window of one regular file inside the roots. */
+function fileRead(policy: AuthPolicy, p: Record<string, unknown>): RpcOutcome {
+  try {
+    const rawPath = p["path"]
+    if (typeof rawPath !== "string") return fileError("invalid_request", "path must be a string")
+    const offsetArg = parseFileInt(p["offset"], 1, 1, Number.MAX_SAFE_INTEGER, "offset")
+    if (!offsetArg.ok) return fileError("invalid_request", offsetArg.message)
+    const limitArg = parseFileInt(p["limit"], FILE_READ_DEFAULT_LIMIT, 1, FILE_READ_MAX_LIMIT, "limit")
+    if (!limitArg.ok) return fileError("invalid_request", limitArg.message)
+    const offset = offsetArg.value
+    const limit = limitArg.value
+    const target = resolveFileTarget(policy, rawPath)
+    if (!target.ok) return fileError(target.code, target.message)
+    const stat = statFileTarget(target.path)
+    if (!stat.ok) return fileError(stat.code, stat.message)
+    if (stat.stat.isDirectory()) return fileError("invalid_request", "path is a directory, not a regular file")
+    if (!stat.stat.isFile()) return fileError("invalid_request", "path is not a regular file")
+    const window = readTextWindow(target.path, offset, limit, {
+      maxWholeFileBytes: FILE_READ_SMALL_FILE_MAX_BYTES,
+      maxScanBytes: FILE_READ_MAX_SCAN_BYTES,
+      maxRetainedBytes: FILE_READ_MAX_RETAINED_BYTES,
+    })
+    if (!window.ok) return fileError("read_failed", window.error)
+    const clipped = clipUtf8(window.lines.join("\n"), FILE_READ_MAX_BYTES)
+    return {
+      ok: true,
+      result: {
+        path: rawPath,
+        offset,
+        limit,
+        content: clipped.text,
+        truncated: clipped.truncated,
+        more: window.more || clipped.truncated,
+        ...(window.note !== undefined ? { note: window.note } : {}),
+      },
+    }
+  } catch (e) {
+    return fileError("read_failed", `could not read file: ${errorMessage(e)}`)
+  }
+}
+
+function compareFileEntries(a: FileListEntry, b: FileListEntry): number {
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+}
+
+/** `file.list`: roots when path is omitted, else a bounded listing of one allowed dir. */
+function fileList(policy: AuthPolicy, p: Record<string, unknown>): RpcOutcome {
+  try {
+    const depthArg = parseFileInt(p["depth"], 1, 1, FILE_LIST_MAX_DEPTH, "depth")
+    if (!depthArg.ok) return fileError("invalid_request", depthArg.message)
+    const depth = depthArg.value
+    const rawPath = p["path"]
+    if (rawPath !== undefined && typeof rawPath !== "string") {
+      return fileError("invalid_request", "path must be a string")
+    }
+    if (rawPath === undefined) {
+      const roots = fileRoots(policy)
+      if (roots.length === 0) return fileError("path_not_allowed", emptyFileRootsFailure().message)
+      const sorted = [...roots].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      const entries: FileListEntry[] = sorted.slice(0, FILE_LIST_MAX_ENTRIES).map((root) => ({
+        path: root,
+        name: basename(root) || root,
+        type: "dir",
+      }))
+      return { ok: true, result: { entries, truncated: sorted.length > FILE_LIST_MAX_ENTRIES } }
+    }
+    const target = resolveFileTarget(policy, rawPath)
+    if (!target.ok) return fileError(target.code, target.message)
+    const stat = statFileTarget(target.path)
+    if (!stat.ok) return fileError(stat.code, stat.message)
+    if (!stat.stat.isDirectory()) return fileError("invalid_request", "path is not a directory")
+
+    const entries: FileListEntry[] = []
+    let truncated = false
+    const walk = (dir: string, level: number, isRoot: boolean): boolean => {
+      let dirents: Dirent[]
+      try {
+        dirents = readdirSync(dir, { withFileTypes: true })
+      } catch (e) {
+        if (isRoot) throw e
+        return false
+      }
+      dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      for (const entry of dirents) {
+        if (entries.length >= FILE_LIST_MAX_ENTRIES) {
+          truncated = true
+          return true
+        }
+        const full = join(dir, entry.name)
+        let st: Stats
+        try {
+          st = lstatSync(full)
+        } catch {
+          continue
+        }
+        let type: FileListEntry["type"]
+        if (st.isSymbolicLink()) type = "symlink"
+        else if (st.isDirectory()) type = "dir"
+        else if (st.isFile()) type = "file"
+        else type = "other"
+        entries.push({
+          path: full,
+          name: entry.name,
+          type,
+          ...(type === "file" ? { size: st.size } : {}),
+        })
+        if (type === "dir" && level < depth) {
+          if (walk(full, level + 1, false)) return true
+        }
+      }
+      return false
+    }
+    walk(target.path, 1, true)
+    entries.sort(compareFileEntries)
+    return { ok: true, result: { entries, truncated } }
+  } catch (e) {
+    return fileError("read_failed", `could not list directory: ${errorMessage(e)}`)
+  }
+}
+
+/** Length of the group header starting at `(` (e.g. `(?:` is 3). */
+function regexGroupHeaderLength(pattern: string, open: number): number {
+  if (pattern.charAt(open + 1) !== "?") return 1
+  const next = pattern.charAt(open + 2)
+  if (next === ":" || next === "=" || next === "!") return 3
+  if (next === "<") {
+    const after = pattern.charAt(open + 3)
+    if (after === "=" || after === "!") return 4
+    const close = pattern.indexOf(">", open + 3)
+    if (close !== -1) return close - open + 1
+  }
+  return 2
+}
+
+/** Length of a quantifier (`*`, `+`, `?`, or `{m,n}`) at `index`, or 0. */
+function regexQuantifierLength(pattern: string, index: number): number {
+  const ch = pattern.charAt(index)
+  if (ch === "*" || ch === "+" || ch === "?") return 1
+  if (ch !== "{") return 0
+  const match = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(index))
+  return match === null ? 0 : match[0].length
+}
+
+/** Split a group's top-level `|` alternatives (respecting escapes/classes/nesting). */
+function splitRegexAlternatives(content: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let depth = 0
+  let inClass = false
+  for (let i = 0; i < content.length; i++) {
+    const ch = content.charAt(i)
+    if (ch === "\\") {
+      i += 1
+      continue
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false
+      continue
+    }
+    if (ch === "[") {
+      inClass = true
+      continue
+    }
+    if (ch === "(") {
+      depth += 1
+      continue
+    }
+    if (ch === ")") {
+      if (depth > 0) depth -= 1
+      continue
+    }
+    if (ch === "|" && depth === 0) {
+      parts.push(content.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(content.slice(start))
+  return parts
+}
+
+/**
+ * True when a quantified group's alternatives overlap by a prefix (for example
+ * `(a|aa)+` or `(a|a)+`), which can backtrack exponentially even without an
+ * inner quantifier. Disjoint alternatives like `(foo|bar)+` stay allowed.
+ */
+function hasAmbiguousRegexAlternation(content: string): boolean {
+  const branches = splitRegexAlternatives(content)
+  if (branches.length < 2) return false
+  for (let i = 0; i < branches.length; i++) {
+    const a = branches[i] ?? ""
+    if (a.length === 0) return true
+    for (let j = 0; j < branches.length; j++) {
+      if (i === j) continue
+      const b = branches[j] ?? ""
+      if (b.length === 0 || b.startsWith(a)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Reject regex shapes that can block the daemon's event loop synchronously:
+ * nested quantifiers (`(a+)+`, `(?:.*)*`, `((a+))+`), and quantified groups
+ * with ambiguous alternation (`(a|aa)+`). Normal regex searches stay allowed;
+ * matching is also bounded by `FILE_GREP_REGEX_MAX_LINE_CHARS` per line.
+ */
+function unsafeGrepRegex(pattern: string): string | null {
+  interface Frame {
+    contentStart: number
+    hasQuantifier: boolean
+    hasAlternation: boolean
+  }
+  const frames: Frame[] = []
+  let inClass = false
+  let i = 0
+  while (i < pattern.length) {
+    const ch = pattern.charAt(i)
+    if (ch === "\\") {
+      i += 2
+      continue
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false
+      i += 1
+      continue
+    }
+    if (ch === "[") {
+      inClass = true
+      i += 1
+      continue
+    }
+    if (ch === "(") {
+      const header = regexGroupHeaderLength(pattern, i)
+      frames.push({ contentStart: i + header, hasQuantifier: false, hasAlternation: false })
+      i += header
+      continue
+    }
+    if (ch === ")") {
+      const frame = frames.pop()
+      if (frame === undefined) {
+        i += 1
+        continue
+      }
+      const quantified = regexQuantifierLength(pattern, i + 1)
+      if (quantified > 0 && frame.hasQuantifier) {
+        return "regular expression contains nested repetition, which is not allowed"
+      }
+      if (quantified > 0 && frame.hasAlternation) {
+        const content = pattern.slice(frame.contentStart, i)
+        if (hasAmbiguousRegexAlternation(content)) {
+          return "regular expression contains ambiguous alternation under repetition, which is not allowed"
+        }
+      }
+      const parent = frames[frames.length - 1]
+      if (parent !== undefined) {
+        if (frame.hasQuantifier || quantified > 0) parent.hasQuantifier = true
+        if (frame.hasAlternation) parent.hasAlternation = true
+      }
+      if (quantified > 0) {
+        i += 1 + quantified
+        if (pattern.charAt(i) === "?") i += 1
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if (ch === "|") {
+      const frame = frames[frames.length - 1]
+      if (frame !== undefined) frame.hasAlternation = true
+      i += 1
+      continue
+    }
+    const quantified = regexQuantifierLength(pattern, i)
+    if (quantified > 0) {
+      const frame = frames[frames.length - 1]
+      if (frame !== undefined) frame.hasQuantifier = true
+      i += quantified
+      if (pattern.charAt(i) === "?") i += 1
+      continue
+    }
+    i += 1
+  }
+  return null
+}
+
+/** `file.grep`: bounded literal/RegExp line search inside the allowed roots. */
+function fileGrep(policy: AuthPolicy, p: Record<string, unknown>): RpcOutcome {
+  try {
+    const rawPath = p["path"]
+    if (typeof rawPath !== "string") return fileError("invalid_request", "path must be a string")
+    const pattern = p["pattern"]
+    if (typeof pattern !== "string") return fileError("invalid_request", "pattern must be a string")
+    if (pattern.length < 1 || pattern.length > FILE_GREP_MAX_PATTERN_CHARS) {
+      return fileError("invalid_request", `pattern must be 1-${FILE_GREP_MAX_PATTERN_CHARS} characters`)
+    }
+    const regexRaw = p["regex"]
+    if (regexRaw !== undefined && typeof regexRaw !== "boolean") {
+      return fileError("invalid_request", "regex must be a boolean")
+    }
+    const ignoreRaw = p["ignoreCase"]
+    if (ignoreRaw !== undefined && typeof ignoreRaw !== "boolean") {
+      return fileError("invalid_request", "ignoreCase must be a boolean")
+    }
+    const limitArg = parseFileInt(p["limit"], FILE_GREP_DEFAULT_LIMIT, 1, FILE_GREP_MAX_LIMIT, "limit")
+    if (!limitArg.ok) return fileError("invalid_request", limitArg.message)
+    const maxFilesArg = parseFileInt(p["maxFiles"], FILE_GREP_DEFAULT_MAX_FILES, 1, FILE_GREP_MAX_FILES, "maxFiles")
+    if (!maxFilesArg.ok) return fileError("invalid_request", maxFilesArg.message)
+    const limit = limitArg.value
+    const maxFiles = maxFilesArg.value
+    const ignoreCase = ignoreRaw === true
+
+    const isRegex = regexRaw !== false
+    let matchesLine: (line: string) => boolean
+    if (!isRegex) {
+      const needle = ignoreCase ? pattern.toLowerCase() : pattern
+      matchesLine = ignoreCase
+        ? (line) => line.toLowerCase().includes(needle)
+        : (line) => line.includes(needle)
+    } else {
+      const unsafe = unsafeGrepRegex(pattern)
+      if (unsafe !== null) return fileError("invalid_request", unsafe)
+      let re: RegExp
+      try {
+        re = new RegExp(pattern, ignoreCase ? "i" : "")
+      } catch (e) {
+        return fileError("invalid_request", `invalid regular expression: ${errorMessage(e)}`)
+      }
+      matchesLine = (line) => re.test(line)
+    }
+
+    const target = resolveFileTarget(policy, rawPath)
+    if (!target.ok) return fileError(target.code, target.message)
+    const stat = statFileTarget(target.path)
+    if (!stat.ok) return fileError(stat.code, stat.message)
+    const st = stat.stat
+    if (!st.isFile() && !st.isDirectory()) {
+      return fileError("invalid_request", "path must be a regular file or directory")
+    }
+
+    const matches: FileGrepMatch[] = []
+    let scannedFiles = 0
+    let visitedFiles = 0
+    let walkedEntries = 0
+    let totalBytes = 0
+    let truncated = false
+    let stopped = false
+
+    const scanFile = (filePath: string, size: number, direct: boolean): string | null => {
+      if (stopped) return null
+      if (size > FILE_GREP_MAX_FILE_BYTES) return null
+      const remaining = FILE_GREP_MAX_TOTAL_BYTES - totalBytes
+      if (remaining <= 0) {
+        truncated = true
+        stopped = true
+        return null
+      }
+      const readLen = Math.min(size, remaining)
+      let fd: number | null = null
+      let buf: Buffer
+      try {
+        fd = openSync(filePath, "r")
+        const raw = Buffer.allocUnsafe(Math.max(1, readLen))
+        let offset = 0
+        while (offset < readLen) {
+          const n = readSync(fd, raw, offset, readLen - offset, offset)
+          if (n <= 0) break
+          offset += n
+        }
+        buf = raw.subarray(0, offset)
+      } catch (e) {
+        if (direct) return errorMessage(e)
+        return null
+      } finally {
+        if (fd !== null) {
+          try {
+            closeSync(fd)
+          } catch {
+            // best-effort
+          }
+        }
+      }
+      totalBytes += buf.length
+      const sniffLen = Math.min(FILE_GREP_BINARY_SNIFF_BYTES, buf.length)
+      for (let i = 0; i < sniffLen; i++) {
+        if (buf[i] === 0) return null
+      }
+      scannedFiles += 1
+      const partial = size > readLen
+      const lines = buf.toString("utf8").split("\n")
+      for (let i = 0; i < lines.length; i++) {
+        if (stopped) break
+        const rawLine = lines[i] ?? ""
+        let line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+        if (isRegex && line.length > FILE_GREP_REGEX_MAX_LINE_CHARS) {
+          line = line.slice(0, FILE_GREP_REGEX_MAX_LINE_CHARS)
+          truncated = true
+        }
+        if (!matchesLine(line)) continue
+        matches.push({
+          path: filePath,
+          line: i + 1,
+          text: line.length > FILE_GREP_MAX_LINE_CHARS ? line.slice(0, FILE_GREP_MAX_LINE_CHARS) : line,
+        })
+        if (matches.length >= limit) {
+          truncated = true
+          stopped = true
+          break
+        }
+      }
+      if (partial && !stopped) {
+        truncated = true
+        stopped = true
+      }
+      return null
+    }
+
+    const walkDir = (dir: string, isRoot: boolean, depth: number): void => {
+      if (stopped) return
+      let dirents: Dirent[]
+      try {
+        dirents = readdirSync(dir, { withFileTypes: true })
+      } catch (e) {
+        if (isRoot) throw e
+        return
+      }
+      dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      for (const entry of dirents) {
+        if (stopped) return
+        if (entry.name === ".git" || entry.name === "node_modules") continue
+        if (walkedEntries >= FILE_GREP_MAX_WALK_ENTRIES) {
+          truncated = true
+          stopped = true
+          return
+        }
+        walkedEntries += 1
+        const full = join(dir, entry.name)
+        let lst: Stats
+        try {
+          lst = lstatSync(full)
+        } catch {
+          continue
+        }
+        if (lst.isSymbolicLink()) continue
+        if (lst.isDirectory()) {
+          if (depth >= FILE_GREP_MAX_DEPTH) {
+            truncated = true
+            continue
+          }
+          walkDir(full, false, depth + 1)
+          continue
+        }
+        if (!lst.isFile()) continue
+        if (visitedFiles >= maxFiles) {
+          truncated = true
+          stopped = true
+          return
+        }
+        visitedFiles += 1
+        if (lst.size > FILE_GREP_MAX_FILE_BYTES) continue
+        scanFile(full, lst.size, false)
+      }
+    }
+
+    if (st.isFile()) {
+      const error = scanFile(target.path, st.size, true)
+      if (error !== null) return fileError("read_failed", `could not read file: ${error}`)
+    } else {
+      walkDir(target.path, true, 0)
+    }
+    return { ok: true, result: { matches, scannedFiles, truncated } }
+  } catch (e) {
+    return fileError("read_failed", `search failed: ${errorMessage(e)}`)
   }
 }
 

@@ -83,6 +83,8 @@ sensus cloud scopes              # show the host-granted scopes
 sensus cloud scopes --allow view,chat
 sensus cloud scopes --delete-transcripts on|off
 sensus cloud scopes --update on|off
+sensus cloud scopes --read-files on|off
+sensus cloud scopes --allow-cwd '/home/you/projects,/srv/app'
 sensus cloud disable             # keep the pairing, stop the connection
 sensus cloud enable
 sensus cloud unpair
@@ -150,6 +152,17 @@ Host updates are off by default. `sensus cloud scopes --update on` lets the pane
 host to install a release; the binary is replaced and the service restarts, so live
 shells, chats, and running turns end. It needs the `control` scope. `--update off` turns it
 back off.
+
+Read-only file inspection is off by default, and none of the pairing presets turns it on.
+`sensus cloud scopes --read-files on` warns that the cloud can list, read, and search files
+under the allowed roots. `--allow-cwd` sets those roots as comma-separated absolute
+directories (quote the list so the shell keeps it together; an empty value clears the
+roots). The same roots are the directories the cloud may open terminals in. Without any
+roots, file inspection stays unavailable. Only paths inside the roots are reachable,
+symbolic links that point outside are refused, non-regular files cannot be read, and every
+listing, read, and search is bounded (including tree traversal, scanned bytes, line
+prefixes for regex matching, and regex patterns that could backtrack catastrophically).
+`--read-files off` turns it back off.
 
 The scopes are the host's own policy, but the cloud remembers the set approved when you
 paired. `sensus cloud scopes --allow` cannot add scopes beyond that set. To widen a view-only

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runCloud, type CloudDaemonStatus } from "../../../src/daemon/cloud/cli"
@@ -245,11 +245,14 @@ describe("sensus cloud pair", () => {
       startDaemon: boolean
       deleteTranscripts: boolean
       updateDaemon: boolean
+      readFiles: boolean
     }
     expect(policy.scopes).toEqual(["view", "chat", "control", "orchestrator"])
     expect(policy.startDaemon).toBe(true)
     expect(policy.deleteTranscripts).toBe(true)
     expect(policy.updateDaemon).toBe(true)
+    // Read-only file access is never enabled by a preset; it stays explicit.
+    expect(policy.readFiles).toBe(false)
     expect(yolo.err.join("\n")).toContain("YOLO")
     expect(yolo.err.join("\n")).toContain("permanently")
     expect(yolo.err.join("\n")).toContain("replace/restart")
@@ -889,6 +892,126 @@ describe("sensus cloud pair", () => {
     expect(bad.err.join("\n")).toContain("on` or `off")
   })
 
+  test("scopes --read-files toggles the file-inspection opt-in, warns, and shows status", async () => {
+    const home = tempHome()
+    const { io } = capture()
+    const { fetchImpl } = fakeFetch()
+    await runCloud(
+      ["pair", "--cloud", "https://cloud.example", "--code", "ABCD-EFGH", "--allow", "view", "--no-wait"],
+      io,
+      { HOME: home, SENSUS_HOME: home, USER: "tester" },
+      baseOpts(home, 1000, { fetchImpl }),
+    )
+
+    const shown = capture()
+    expect(await runCloud(["scopes"], shown.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000))).toBe(0)
+    expect(shown.out.join("\n")).toContain("allowed cwd (none)")
+    expect(shown.out.join("\n")).toContain("read files  off")
+
+    const on = capture()
+    expect(
+      await runCloud(
+        ["scopes", "--read-files", "on"],
+        on.io,
+        { HOME: home, SENSUS_HOME: home },
+        baseOpts(home, 1000),
+      ),
+    ).toBe(0)
+    const enabled = JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8"))
+    expect(enabled.readFiles).toBe(true)
+    expect(enabled.scopes).toEqual(["view"])
+    expect(on.out.join("\n")).toContain("read files  on")
+    expect(on.err.join("\n")).toContain("list, read, and search files under the allowed roots")
+    expect(on.err.join("\n")).toContain("no allowed roots")
+
+    const after = capture()
+    expect(await runCloud(["scopes"], after.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000))).toBe(0)
+    expect(after.out.join("\n")).toContain("read files  on")
+
+    const off = capture()
+    expect(
+      await runCloud(
+        ["scopes", "--read-files", "off"],
+        off.io,
+        { HOME: home, SENSUS_HOME: home },
+        baseOpts(home, 1000),
+      ),
+    ).toBe(0)
+    expect(JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8")).readFiles).toBe(false)
+    expect(off.out.join("\n")).toContain("read files  off")
+
+    const bad = capture()
+    expect(
+      await runCloud(
+        ["scopes", "--read-files", "maybe"],
+        bad.io,
+        { HOME: home, SENSUS_HOME: home },
+        baseOpts(home, 1000),
+      ),
+    ).toBe(1)
+    expect(bad.err.join("\n")).toContain("on` or `off")
+  })
+
+  test("scopes --allow-cwd sets, normalizes, shows, and clears absolute roots", async () => {
+    const home = tempHome()
+    const rootA = join(home, "work-a")
+    const rootB = join(home, "work-b")
+    mkdirSync(rootA)
+    mkdirSync(rootB)
+    const canonicalA = realpathSync(rootA)
+    const canonicalB = realpathSync(rootB)
+    const { io } = capture()
+    const { fetchImpl } = fakeFetch()
+    await runCloud(
+      ["pair", "--cloud", "https://cloud.example", "--code", "ABCD-EFGH", "--allow", "view", "--no-wait"],
+      io,
+      { HOME: home, SENSUS_HOME: home, USER: "tester" },
+      baseOpts(home, 1000, { fetchImpl }),
+    )
+
+    const set = capture()
+    expect(
+      await runCloud(
+        ["scopes", "--allow-cwd", `${rootA}, ${rootB}`, "--read-files", "on"],
+        set.io,
+        { HOME: home, SENSUS_HOME: home },
+        baseOpts(home, 1000),
+      ),
+    ).toBe(0)
+    const policy = JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8"))
+    expect(policy.allowedCwd).toEqual([canonicalA, canonicalB])
+    expect(policy.readFiles).toBe(true)
+    expect(set.out.join("\n")).toContain(`allowed cwd ${canonicalA}, ${canonicalB}`)
+    expect(set.err.join("\n")).toContain("list, read, and search files under the allowed roots")
+    expect(set.err.join("\n")).toContain(canonicalA)
+
+    const shown = capture()
+    expect(await runCloud(["scopes"], shown.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000))).toBe(0)
+    expect(shown.out.join("\n")).toContain(`allowed cwd ${canonicalA}, ${canonicalB}`)
+
+    const relative = capture()
+    expect(
+      await runCloud(
+        ["scopes", "--allow-cwd", `${rootA},relative/path`],
+        relative.io,
+        { HOME: home, SENSUS_HOME: home },
+        baseOpts(home, 1000),
+      ),
+    ).toBe(1)
+    expect(relative.err.join("\n")).toContain("must be absolute")
+    expect(JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8")).allowedCwd).toEqual([
+      canonicalA,
+      canonicalB,
+    ])
+
+    const cleared = capture()
+    expect(
+      await runCloud(["scopes", "--allow-cwd", ""], cleared.io, { HOME: home, SENSUS_HOME: home }, baseOpts(home, 1000)),
+    ).toBe(0)
+    expect(JSON.parse(readFileSync(join(home, "auth", "policy.json"), "utf8")).allowedCwd).toEqual([])
+    expect(cleared.out.join("\n")).toContain("allowed cwd (none)")
+  })
+
   test("status is machine-readable when unpaired and after pairing", async () => {
     const home = tempHome()
     const unpaired = capture()
@@ -1193,6 +1316,24 @@ describe("cloud config profile pull", () => {
     const narrowed = intersectConnectorProfile(result.profile!, ["view"], 8)
     expect(narrowed.scopes).toEqual(["view"])
     expect(narrowed.maxStreams).toBe(2)
+  })
+
+  test("a profile that denies files.read parses and pulls successfully", async () => {
+    const deniesFiles: ConnectorConfigProfile = {
+      ...valid,
+      deniedFeatures: ["files.read"],
+    }
+    expect(parseConnectorConfigProfile(deniesFiles)).toEqual(deniesFiles)
+    const calls: string[] = []
+    const result = await fetchConnectorConfig(connection, {
+      fetchImpl: async (input) => {
+        calls.push(String(input))
+        return Response.json({ version: 1, profile: deniesFiles, serverTime: Date.now() })
+      },
+    })
+    expect(result.ok).toBe(true)
+    expect(result.profile).toEqual(deniesFiles)
+    expect(calls[0]).toBe("https://cloud.example/api/connector/config")
   })
 
   test("a malformed profile is rejected instead of falling back to a wider default", async () => {

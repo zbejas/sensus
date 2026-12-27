@@ -261,10 +261,11 @@ first and is never allowed whatever the scopes.
 
 ### Cloud reads: transcripts, memory, and chat images
 
-`hello.features` advertises `transcript.read`, `memory.read`, `memory.write`, and
-`chat.images` always (the embedded broker validates and forwards images);
-`transcript.delete` is advertised only when `deleteTranscripts` is true. The ops are bounded
-in-process reads of the same data the TUI uses; none of them proxies arbitrary REST.
+`hello.features` advertises `transcript.read`, `memory.read`, `memory.write`, `chat.tasks`,
+and `chat.images` always (the embedded broker validates and forwards images and background
+task controls); `transcript.delete` is advertised only when `deleteTranscripts` is true.
+The ops are bounded in-process reads and narrow chat controls of the same data the TUI uses;
+none of them proxies arbitrary REST.
 
 `chat.send` may carry `images: [{ name, mediaType, data }]` with base64 data. The broker
 accepts PNG/JPEG/WebP/GIF only, at most 2 images, 1.25 MiB each and 2.5 MiB total raw. It
@@ -272,6 +273,16 @@ strictly validates canonical base64 and sniffs the magic bytes; a mismatched lab
 `invalid_request`. The cloud upload route enforces the same caps. Outbound image records on
 `chat.message`/`chat.state`/`chat.plan` are reduced to `{ id, name, mediaType, bytes, width?, height? }`
 before they reach the cloud, so an absolute host `path` never leaves the machine.
+
+Background task summaries on `chat.meta`/`chat.state.meta` are allowlisted and bounded
+before leaving the host: `backgroundTasks` is capped at 20 entries, fields are limited to
+`id`, `kind`, `title`, `status`, `startedAt`, `finishedAt?`, `exitCode?`, `agent?`,
+`description?`, free-form strings are clipped (200/80/120 chars) and absolute host paths are
+redacted, and `owner` never crosses the tunnel. `activeJobCount` is clamped to a
+non-negative integer. On a chat or run stream, `chat.background` (requires `chat` or
+`orchestrator` scope as the stream kind demands) and `chat.taskKill { taskId }` (positive
+integer) forward as normalized daemon requests to the stream's owning chat; `chatId`
+mismatches, invalid ids, and extra fields are `invalid_request`/blocked with typed errors.
 
 | Op | Scope | Result (bounded) |
 |---|---|---|
@@ -298,7 +309,10 @@ an unsupported `version`, or a malformed profile keeps the last cached value (or
 never fails the tunnel.
 
 The response is `{ version: 1, profile: { id, name, updatedAt, scopes, deniedFeatures,
-chatApproval, conductorApprovals, maxStreams } | null, serverTime }`. The host caches by
+chatApproval, conductorApprovals, maxStreams } | null, serverTime }`. `deniedFeatures` is
+parsed strictly against the known set (`transcript.read`, `transcript.delete`,
+`memory.read`, `memory.write`, `daemon.update`, `chat.tasks`); an unknown feature
+invalidates the pull rather than silently widening. The host caches by
 `profile.updatedAt` and exposes the profile through `/v1/cloud/status` and
 `sensus cloud status`. It intersects the profile's scopes with the local policy and clamps
 `maxStreams`, so a broken or malicious cloud response can only narrow, never widen. A pull

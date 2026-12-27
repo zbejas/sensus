@@ -20,7 +20,7 @@ import { SessionIndex, type SessionSearchBridge } from "../../session/indexDb.ts
 import { createProvider } from "../provider/provider.ts"
 import { ChatSession } from "./chatSession.ts"
 import { requestSessionTitle } from "./title.ts"
-import type { FirstPromptInfo } from "./chatMessages.ts"
+import type { FirstPromptInfo, SubagentChatHandle, TerminalSnapshotForChat } from "./chatMessages.ts"
 import { MemoryStore } from "../memory/store.ts"
 import { AuditLog } from "../audit.ts"
 import type { MemoryLimits, MemorySnapshot } from "../memory/types.ts"
@@ -133,6 +133,8 @@ export class ChatHost {
   private agents: AgentsCatalog = { agents: [], byName: {}, warnings: [] }
   /** Current skills catalog (docs/skills.md; swapped by /reload). */
   private skills: SkillsCatalog = { skills: [], byName: {}, warnings: [] }
+  /** Monotonic id for isolated read-only subagent transcripts. */
+  private subagentSeq = 0
   /**
    * Config-change listeners — THE single seam by which a config swap reaches
    * the UI (docs/config.md "Live config reload"). App registers ONE listener
@@ -565,6 +567,7 @@ export class ChatHost {
         sudoAskpassBroker.disarm()
       },
       onFirstPrompt: (info) => this.generateSessionTitle(info, (title) => chat.setSessionTitle(title)),
+      createSubagentChat: (opts) => this.createSubagentChat(opts),
     })
     // Extensions session-start (docs/extensions.md): the tab's session now
     // exists (fresh or resumed). Fire-and-forget; the sink never throws.
@@ -590,6 +593,57 @@ export class ChatHost {
       resumed: resumePath !== undefined,
     })
     return chat
+  }
+
+  /**
+   * Build an isolated read-only child chat for the `subagent` tool. It shares
+   * config/provider/tools/terminal context, gets a fresh history and its own
+   * transcript file under `<dataDir>/subagents/` (outside session search), and
+   * auto-runs calls that pass the read-only guard (the spawn itself was gated).
+   */
+  private createSubagentChat(opts: {
+    agent: string
+    description: string
+    endpoint: string
+    model: string
+    terminal: () => TerminalSnapshotForChat | null
+  }): SubagentChatHandle | null {
+    try {
+      const seq = ++this.subagentSeq
+      const safeAgent = opts.agent.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "agent"
+      const path = join(this.dataDir, "subagents", this.instanceId, `subagent-${seq}-${safeAgent}.jsonl`)
+      const state: ChatFileState = {
+        tabIndex: 0,
+        generation: 0,
+        file: SessionFile.create(path, this.header()),
+      }
+      const child = new ChatSession({
+        getConfig: () => this.getConfig(),
+        catalogVersion: this.catalogVersion,
+        provider: (endpointName) => this.provider(endpointName),
+        file: () => state.file,
+        rotateFile: () => state.file,
+        // Subagent noise must not toast over the parent chat; its final answer
+        // (or failure) is delivered through the background-result message.
+        toast: () => {},
+        reloadConfig: undefined,
+        getInstructions: () => this.getInstructions(),
+        getAgents: () => this.getAgents(),
+        getSkills: () => this.getSkills(),
+        getMemorySnapshot: () => this.getMemorySnapshot(),
+        memory: this.memory,
+        sessionSearch: this.sessionSearch,
+        sessionId: `${this.instanceId}#subagent-${seq}`,
+        readonlyAutoApprove: true,
+      })
+      child.setAgentSelection(opts.agent)
+      child.setModelSelection(opts.endpoint, opts.model)
+      child.attachTerminal(opts.terminal)
+      return child
+    } catch (e) {
+      log.debug("createSubagentChat failed", { err: e })
+      return null
+    }
   }
 
   /**

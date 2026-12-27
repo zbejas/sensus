@@ -48,8 +48,8 @@ this live: Enter captures a new key (modifiers required for letters), `d`/Delete
 default, and the global hotkey layer is re-installed immediately. Actions: `focus-toggle`, `focus-sidebar`,
 `new-tab`, `close-tab`, `tab-prev`, `tab-next`, `open-settings`, `open-menu`, `open-agents`,
 `sidebar-shrink`, `sidebar-grow`, `prefix`, `toggle-approval`, `toggle-thinking`,
-`toggle-details`, `chat-bottom`, `toggle-chat-only`, `copy-message`, `revert-message`,
-`send-code-block`, `paste-image`, `tab-1`..`tab-9`.
+`toggle-details`, `background-command`, `chat-bottom`, `toggle-chat-only`, `copy-message`,
+`revert-message`, `send-code-block`, `paste-image`, `tab-1`..`tab-9`.
 
 | Key | Action | Notes |
 |---|---|---|
@@ -71,6 +71,7 @@ default, and the global hotkey layer is re-installed immediately. Actions: `focu
 | `Ctrl+C` / `Ctrl+Shift+C` | copy the current selection (chat or terminal) | selection-copy layer; without a non-empty selection it falls through (`^C` to the pane, or a draft clear in chat) |
 | `Alt+T` | toggle the most recent thinking block | per-message override; `/thinking` changes the session default |
 | `Alt+E` | toggle the most recent tool card's output expansion | per-card override; `/details` changes the session default |
+| `Ctrl+B` | move the running foreground hidden-shell command to the background | `background-command`; promotes the newest running `shell_background` call to a background job without killing it (the tool result becomes `moved to background job #N`, completion wakes the chat). Takes precedence over readline backward-char in the chat input; the palette row is "Move to background" and the daemon op is `chat.background`. Only meaningful while a foreground hidden command is running; otherwise it is a no-op/error. |
 | `Alt+C` | toggle the message card style | `border` (default; rounded outlined card) ⇄ `fill` (solid notched panel); `/cards` also works |
 | `Alt+End` | jump the chat to the newest message | unpins/returns to the sticky bottom after a manual scroll-up; also the palette's "Jump to latest" |
 | `Alt+Home` | toggle the chat-only view | hides the terminal pane + tab rail and gives the chat the full width, keeping the top tab bar and status bar — for narrow/mobile terminals. Ephemeral: the configured `layout` is untouched, focus is clamped to the chat, and the palette's "Chat-only view" row is the pointer equivalent. A narrow terminal (≤90 cols) starts here automatically (`autoChatOnly`, default on); the key overrides the auto-switch for the session |

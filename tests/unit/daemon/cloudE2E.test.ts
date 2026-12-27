@@ -189,6 +189,7 @@ describe("embedded cloud tunnel", () => {
     expect(features).toContain("memory.read")
     expect(features).toContain("memory.write")
     expect(features).toContain("chat.images")
+    expect(features).toContain("chat.tasks")
     expect(features).not.toContain("transcript.delete")
 
     const pulled = await waitFor(() => (daemon.cloud.status().profile !== null ? daemon.cloud.status() : null))

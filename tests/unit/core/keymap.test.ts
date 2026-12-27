@@ -144,10 +144,11 @@ describe("keymap", () => {
     expect(matchKey(key("", { sequence: "\x1bb" }), km["copy-message"])).toBe(true)
     expect(matchKey(key("", { sequence: "\x1br" }), km["revert-message"])).toBe(true)
     expect(matchKey(key("", { sequence: "\x1bs" }), km["send-code-block"])).toBe(true)
-    // No collision: Alt+C stays the card-style toggle, and the selection-copy
-    // layer owns ctrl+c / ctrl+shift+c (never the keymap).
+    // No collision: Alt+C stays the card-style toggle, Ctrl+B moves the running
+    // hidden command to the background, and the selection-copy layer owns
+    // ctrl+c / ctrl+shift+c (never the keymap).
     expect(findAction(key("c", { meta: true }), km)).toBe("toggle-card-style")
-    expect(findAction(key("b", { ctrl: true }), km)).toBeNull()
+    expect(findAction(key("b", { ctrl: true }), km)).toBe("background-command")
     expect(findAction(key("c", { ctrl: true, shift: true }), km)).toBeNull()
   })
 })

@@ -24,6 +24,7 @@ With terminal focus, `Ctrl+A` on its own reaches the pane after the window expir
 - `Alt+1`…`Alt+9`, `Alt+Left`/`Alt+Right`: jump to or cycle tabs.
 - `Ctrl+O`: settings; `Ctrl+P`: the command palette.
 - `Alt+M`: agent picker; `Alt+Y`: switch between confirm and full-auto; `Alt+T`, `Alt+E`, `Alt+C`: toggle thinking display, tool-card output, and card style.
+- `Ctrl+B`: move the running foreground hidden-shell command to the background (same as the palette's "Move to background").
 - `Alt+B` / `Alt+R` / `Alt+S`: copy the newest message, revert the newest user turn, send the newest code block to the visible pane.
 - `Esc`: abort the running generation in chat focus; in terminal focus it goes to the pane.
 - `y` / `n` / `a`: answer an approval card; `1`…`9`: pick an option when the agent asks a question.
@@ -32,7 +33,7 @@ With terminal focus, `Ctrl+A` on its own reaches the pane after the window expir
 
 ## Keys taken from inner apps
 
-`Ctrl+A` is intercepted for the prefix (see above). `Alt+A`, `Alt+1`…`Alt+9`, `Alt+Left`/`Alt+Right`, `Alt+,`, `Alt+.`, `Alt+M`, `Alt+Y`, `Alt+T`, `Alt+E`, `Alt+C`, `Alt+B`, `Alt+R`, `Alt+S`, `Alt+End`, `Alt+Home`, `Alt+V`, `Ctrl+T`, `Ctrl+W`, `Ctrl+P`, `Ctrl+O`, and `Ctrl+Shift+V` are reserved too. `Ctrl+V` is deliberately left alone so inner apps keep visual-block and quoted-insert; paste is `Ctrl+Shift+V` (or `Alt+V`). An app that needs one of the reserved keys can be run in a plain shell outside sensus.
+`Ctrl+A` is intercepted for the prefix (see above). `Alt+A`, `Alt+1`…`Alt+9`, `Alt+Left`/`Alt+Right`, `Alt+,`, `Alt+.`, `Alt+M`, `Alt+Y`, `Alt+T`, `Alt+E`, `Alt+C`, `Alt+B`, `Alt+R`, `Alt+S`, `Alt+End`, `Alt+Home`, `Alt+V`, `Ctrl+T`, `Ctrl+W`, `Ctrl+P`, `Ctrl+O`, `Ctrl+B`, and `Ctrl+Shift+V` are reserved too. `Ctrl+B` in the chat input no longer moves the cursor backward because it is the background-command hotkey. `Ctrl+V` is deliberately left alone so inner apps keep visual-block and quoted-insert; paste is `Ctrl+Shift+V` (or `Alt+V`). An app that needs one of the reserved keys can be run in a plain shell outside sensus.
 
 ## Slash menu
 
@@ -73,7 +74,7 @@ You can edit the `keymap` key directly:
 }
 ```
 
-The action ids are `focus-toggle`, `focus-sidebar`, `new-tab`, `close-tab`, `tab-prev`, `tab-next`, `open-settings`, `open-menu`, `open-agents`, `sidebar-shrink`, `sidebar-grow`, `prefix`, `toggle-approval`, `toggle-thinking`, `toggle-details`, `toggle-card-style`, `chat-bottom`, `toggle-chat-only`, `copy-message`, `revert-message`, `send-code-block`, `paste-image`, and `tab-1` through `tab-9`. A malformed entry keeps the default binding rather than breaking the keymap.
+The action ids are `focus-toggle`, `focus-sidebar`, `new-tab`, `close-tab`, `tab-prev`, `tab-next`, `open-settings`, `open-menu`, `open-agents`, `sidebar-shrink`, `sidebar-grow`, `prefix`, `toggle-approval`, `toggle-thinking`, `toggle-details`, `toggle-card-style`, `background-command`, `chat-bottom`, `toggle-chat-only`, `copy-message`, `revert-message`, `send-code-block`, `paste-image`, and `tab-1` through `tab-9`. A malformed entry keeps the default binding rather than breaking the keymap.
 
 ## Next steps
 

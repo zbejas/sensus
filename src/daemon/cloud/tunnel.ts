@@ -341,7 +341,14 @@ export class CloudTunnel {
       case "auth.ok": {
         if (this.phase !== "auth.ok") return
         const daemon = await this.opts.broker.daemonFacts().catch(() => ({ state: "unreachable" as const }))
-        const features: string[] = ["terminal.facts", "terminal.handover", "transcript.read", "memory.read", "memory.write"]
+        const features: string[] = [
+          "terminal.facts",
+          "terminal.handover",
+          "transcript.read",
+          "memory.read",
+          "memory.write",
+          "chat.tasks",
+        ]
         // Only advertise the image surface when this broker actually accepts it.
         if (this.opts.broker.chatImages === true) features.push("chat.images")
         // Deletion is permanently destructive and off unless the host opted in.

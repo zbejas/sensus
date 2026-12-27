@@ -28,6 +28,8 @@ your approval first; see [Approvals](/docs/approvals/).
   it can scan the machine once to build a host map.
 - **Load skills.** Reusable procedures you or the agent write are loaded only when relevant.
 - **Use tools from MCP servers.** Connect a server and its tools join the agent's toolbox.
+- **Run background tasks and read-only subagents.** Long jobs keep running after a turn
+  ends, and read-only researcher subagents can work in parallel and report back when done.
 
 For the full list of what it can do and when to reach for it, see [Tools](/docs/tools/).
 
@@ -40,8 +42,11 @@ For the full list of what it can do and when to reach for it, see [Tools](/docs/
    a tool from an MCP server), you get an approval card.
 4. **You decide.** Accept, reject, or allow that kind of action for the rest of the session.
    See [Approvals](/docs/approvals/) for what each choice means.
-5. **It runs the step and reports.** Results appear in the chat as it works. If the task needs
-   more steps, it keeps going through the same loop until it is done or you stop it.
+5. **It runs the step and reports.** Results appear in the chat as it works. Independent
+   read-only or background calls may run in parallel; anything that changes your machine or
+   needs your approval runs in order. If the task needs more steps, it keeps going through the
+   same loop until it is done or you stop it. Background tasks that finish later wake the
+   chat with their result.
 
 Press `Esc` to stop a running turn. Whatever the agent already said is kept, marked as
 aborted.
@@ -62,7 +67,9 @@ Sensus gives the agent two very different places to work, and the difference mat
 - **The hidden shell** is private scratch space. The agent uses it to investigate and to do
   work you delegated. You see nothing in your pane, and the output comes back to the chat.
   Long jobs can keep running in the background after the turn ends; the status bar shows how
-  many are still alive.
+  many are still alive. When one finishes, the agent is notified automatically and can act
+  on the result. A foreground hidden command can be moved to the background with `Ctrl+B`
+  without killing it.
 - **Your terminal** is the pane on the left. The agent types into it only when you ask it to
   show you something or do something in your session. You watch every keystroke.
 

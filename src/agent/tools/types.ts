@@ -85,6 +85,12 @@ export interface ToolContext {
    * (the /reload action); returns a status message, or null when the reload
    * failed. undefined = unavailable (no config host wired). Read-only. */
   reloadConfig?: () => string | null
+  /**
+   * A running foreground shell command exposes its detach switch here so the
+   * session can move it to the background (Ctrl+B / `chat.background`). Called
+   * with null when the call settles.
+   */
+  onForegroundCommand?: (handle: { detach: () => number | null; command: string } | null) => void
 }
 
 export interface RunCommandResult {
@@ -93,8 +99,36 @@ export interface RunCommandResult {
   timedOut: boolean
   /** Killed because the user aborted (Esc), not because of a timeout. */
   aborted: boolean
-  /** A background job id, when started with background: true. */
+  /** A background job id, when started with background: true or detached. */
   jobId?: number
+  /** True when a running foreground command was moved to the background. */
+  detached?: boolean
+}
+
+/** A background shell command or read-only subagent task. */
+export type BackgroundTaskKind = "shell" | "subagent"
+export type BackgroundTaskStatus = "running" | "done" | "error" | "timedout" | "killed"
+
+/** Bounded, serializable task summary for UI / ChatMeta / Cloud. */
+export interface BackgroundTaskInfo {
+  id: number
+  kind: BackgroundTaskKind
+  title: string
+  status: BackgroundTaskStatus
+  startedAt: number
+  finishedAt?: number
+  exitCode?: number | null
+  owner?: string
+  agent?: string
+  description?: string
+}
+
+/** Emitted once when a background task settles naturally (not killed/cleared). */
+export interface BackgroundTaskEvent {
+  type: "finished"
+  task: BackgroundTaskInfo
+  output: string
+  timedOut: boolean
 }
 
 export interface JobReport {

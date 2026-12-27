@@ -4,7 +4,9 @@
 
 `ChatSession` owns one chat per tab and drives the whole turn: it estimates context, appends
 the durable terminal block and the user text, streams a completion, executes any requested
-tools in order behind the approval gate, and repeats until the model stops. This doc owns the
+tools behind the approval gate (independent safe calls in a bounded parallel pool, results in
+call order), and repeats until the model stops. Background shell jobs and read-only subagent
+tasks run detached and wake the chat when they finish. This doc owns the
 loop mechanics, the transport-agnostic event stream a non-UI host subscribes to, and the
 chat-level UX around a turn. Providers are in [`agent-providers.md`](agent-providers.md);
 the tools themselves in [`agent-tools.md`](agent-tools.md); gating in
@@ -24,7 +26,7 @@ streaming display in [`agent-prompt.md`](agent-prompt.md).
 | `src/agent/chat/promptComposer.ts` | Input editor, prompt history ring, draft images, slash-autocomplete state |
 | `src/agent/chat/compaction.ts` | Preflight estimate/trigger (detail in [`agent-context.md`](agent-context.md)) |
 | `src/agent/context.ts` | The per-generation context block (detail in [`agent-context.md`](agent-context.md)) |
-| `src/agent/tools/jobs.ts` | The job registry behind background-job visibility |
+| `src/agent/tools/jobs.ts` | The background task registry (shell jobs + read-only subagent tasks), detach handles, completion events, and bounds |
 
 ## How it works
 
@@ -36,9 +38,14 @@ streaming display in [`agent-prompt.md`](agent-prompt.md).
    [`agent-context.md`](agent-context.md)).
 2. Append this generation's durable terminal context message + the user text to the
    provider history, then build the request: system prompt + session history.
-3. Request a stream with tools. On `finish_reason=tool_calls`: execute each call **in
-   order** (approval gate first when required), append the assistant + tool-result
-   messages, and loop. A provider that emits a mis-cased or partial tool name is repaired
+3. Request a stream with tools. On `finish_reason=tool_calls`: gate and execute the calls,
+   append the assistant + tool-result messages, and loop. When every call in the batch is a
+   parallel-safe tool with no inline gate wait (`shell_background`, `read_file`,
+   `view_image`, `get_scrollback`, `session_search`/`session_list`/`session_view`,
+   `skills_list`/`skill_view`, `host_scan`, `subagent` spawns), they run in a bounded pool
+   of at most **4**; everything mutating, order-dependent, `shell_session`, `ask_user`,
+   subagent kills, or gated inline stays sequential in call order. Tool-result messages
+   always keep the model's call order. A provider that emits a mis-cased or partial tool name is repaired
    against the specs actually sent (`resolveToolName`: exact, then case-insensitive, then a
    unique prefix/suffix); an ambiguous or unknown name is left unchanged so the structured
    `unknown tool "<name>"` result still surfaces. The repair happens **before** the
@@ -152,17 +159,54 @@ Two seams let a transport answer the engine rather than bypass it:
 
 The daemon's WS ops and lifecycle live in [`daemon-api.md`](daemon-api.md).
 
-### Background-job visibility
+### Background tasks & completion notifications
 
-`activeJobs` in `src/agent/tools/jobs.ts` tracks the live jobs: a job started detached outlives the turn, so it
-must never go invisible. A status-bar `jobs:N` chip
-shows the live count for the active tab while any job runs; the turn that started one
-toasts `N background jobs still running — see the jobs chip` (only on a new high-water
-mark, so a long-lived job does not toast every turn); and each generation's context
-block carries an `[agent] background jobs: N running (ids …)` line, which is the agent's
-cheap "are any of my jobs still running?" answer — it can poll (`job: <id>`) or kill
-(`job: <id>, kill: true`) instead of leaving an orphan. `/clear` kills the tab's jobs
-and drops the count.
+`src/agent/tools/jobs.ts` owns one registry for background shell jobs
+(`shell_background { background: true }`) and read-only background subagent tasks
+(`subagent`). Tasks are process-global but tagged with their owning chat session:
+`/clear` and session teardown drop only that tab's tasks, while the daemon reaping and
+finished-task TTL keep memory bounded. The registry caps live jobs at **32** (oldest
+reaped), keeps each shell output buffer around **128k chars** (head+tail with a trimmed
+marker), keeps finished task summaries for **10 minutes**, and exposes at most **20**
+owner-stripped summaries through `backgroundTasks()` / `ChatMeta`.
+
+When a task finishes (or fails, times out, or is deliberately killed; kills emit no
+wakeup), the chat session formats a bounded `<background-result task=… kind=… status=…>`
+block (result cap **16k chars** for the wakeup; subagent child answers are clipped to
+**32k**). If a generation is running, the result is injected as a synthetic user message
+at the next loop boundary (after draining steers). If the chat is idle, a synthetic
+generation starts automatically with a system bubble naming the task. `background-tasks`
+events emit the new meta, so the TUI, daemon `ChatMeta`, and Cloud task panel update
+live.
+
+A live job still outlives the turn and must never go invisible: a status-bar `jobs:N`
+chip shows the active tab's live count; the turn that started one toasts
+`N background jobs still running: see the jobs chip` (only on a new high-water mark, so a
+long-lived job does not toast every turn); and each generation's context block carries an
+`[agent] background jobs: N running (ids …)` line, so the agent can poll (`job: <id>`) or
+kill (`job: <id>, kill: true`) instead of leaving an orphan.
+
+**Ctrl+B detach.** A foreground hidden shell call (`shell_background` without
+`background: true`) exposes a detach handle through `ToolContext.onForegroundCommand`.
+`ChatSession.detachForegroundShell()` (key action `background-command`, default `Ctrl+B`,
+command palette "Move to background", daemon `chat.background`) promotes the newest running
+foreground hidden shell to a normal background job without killing the process: the tool
+result becomes `moved to background job #N`, the job's own 1800s cap applies, and its
+completion wakes the chat normally. Detached calls skip sudo retry loops. Background jobs
+started with `background: true` and subagent tasks are owned by the registry and can be
+killed by id.
+
+**Read-only subagents.** The `subagent` tool spawns a fresh child `ChatSession` using an
+agent whose definition is `readonly: true` (built-in `scout`/`ask` or a custom readonly
+agent), isolated under `<dataDir>/subagents/<instance>/…jsonl` outside session search. The
+spawn itself passes the parent's normal approval gate in `confirm` mode; the child has no
+one to answer prompts, so after the read-only guard its calls auto-run without cards (the
+guard is still the hard `deny`), and `ask_user`/`subagent`/`shell_session` are dropped from
+its request. Up to **3** child tasks run concurrently per chat session, each capped at
+**10** child tool turns and a **10 minute** wall-clock task timeout. Its final answer comes
+back through the same background-result wakeup; `task: <id>, kill: true` cancels one.
+The child does not inherit parent conversation history, only config/prompt/terminal context,
+and its transcript is cleanup data, not a browsable session.
 
 ### Doom-loop guard
 
@@ -184,7 +228,9 @@ notification can never break the render.
 
 ## Gotchas & invariants
 
-- **Tool execution is sequential**, never parallel — cards and approvals depend on order.
+- **Tool execution is ordered but not always sequential**: independent parallel-safe calls
+  with no inline gate run in a bounded pool (max 4), while mutations, `shell_session`,
+  `ask_user`, and gated calls stay sequential; cards and provider results preserve order.
 - **Esc is one `AbortSignal`** for the fetch, the hidden command's process group, and
   pending card waits. A partial answer is kept and marked aborted. The abort reason is
   threaded from the caller (Esc/`chat.abort` = `user`, rewind, plan cancel, shell exit,

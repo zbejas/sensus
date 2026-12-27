@@ -121,13 +121,26 @@ event stream", [`daemon-api.md`](daemon-api.md)).
 When the active agent has `readonly: true` ([`agents.md`](agents.md) `readonly`),
 `gateDecision` returns a terminal `deny` **before** the mode/
 `permission`/trust/policy pipeline via `readonlyGuardDecision`, so nothing can un-deny it. `edit_file`, `write_file`,
-`shell_session`, and MCP tools are refused outright; a `shell_background`
+`shell_session`, `subagent`, and MCP tools are refused outright; a `shell_background`
 command is refused unless `isReadOnlyShellCommand` accepts it (no redirects, mutators,
 package managers, service/container control, sudo, git writes, `find -delete`, `xargs`, …).
 `memory` is decided per action: `list`/`read` pass (a researcher must read HOST.md and
 JOURNAL.md), every write action is denied with the same guard source.
 The denial surfaces as `Denied: read-only agent: …` and is emitted with
 `source: "guard"`.
+
+### Background subagents
+
+The `subagent` tool is an ordinary core tool: its spawn call passes the parent's gate in
+`confirm` mode (a card naming the agent and task, or part of the batch plan when several
+spawn together), and `deny`/`readonly` rules still apply. Once approved, the child session is
+constructed with `readonlyAutoApprove: true`: the read-only guard runs first on every child
+call (so mutations remain terminal `deny`), `ask_user`/`subagent` are denied, and calls that
+pass the guard run without an approval card because there is no interactive parent turn or
+client guaranteed to answer them. A readonly parent cannot spawn children (`subagent` is in
+`READONLY_DENIED_TOOLS`). A child's final answer is returned as an untrusted
+`<background-result>` message, not as an approval bypass; the parent must still gate any
+follow-up actions.
 
 ### Extensions seam
 
@@ -168,9 +181,10 @@ commits those. A line with a trustable class offers the plan-level
 (like today). A single gated call is unchanged — it keeps its plain card; `ask_user`
 still blocks inline and a terminal `deny` still never renders a card. The plan card is
 display-only (never sent to the provider; lost on resume, where the individual result
-cards replay). Committing runs the calls sequentially in their original order; each
-still renders its own result card (approved/rejected + output), but a batch member never
-separately blocks on a pending card. See [`ui.md`](ui.md) "Tool cards" and
+cards replay). Committing runs the calls in their original order; when every committed call
+is parallel-safe with no inline gate, they may run concurrently (bounded, max 4), otherwise
+sequentially. Each still renders its own result card (approved/rejected + output), but a
+batch member never separately blocks on a pending card. See [`ui.md`](ui.md) "Tool cards" and
 [`keybindings.md`](keybindings.md).
 
 ## Gotchas & invariants
@@ -178,7 +192,10 @@ separately blocks on a pending card. See [`ui.md`](ui.md) "Tool cards" and
 - **`gateDecision` is the single enforcement point**; the destructive floor is not waivable
   by rules, prefixes, session trust, or an `ApprovalPolicy`, and a `deny` is terminal.
 - **The read-only guard runs before the permission/policy pipeline** — nothing can un-deny
-  it, and it is enforced at the execution layer, not merely in the agent's prompt.
+  it, and it is enforced at the execution layer, not merely in the agent's prompt,
+  including a background subagent child's auto-approve path.
+- **Subagent spawn is gated; child calls are guard-only**: a background child cannot render
+  cards, so the guard is its enforcement point and its result is untrusted data.
 - **Session trust is in-memory only; `allowPrefixes` is persistent config.** Trust dies with
   the process and is consulted after the destructive floor; a compound command never offers
   trust; a trust-exempt class never carries the `a` affordance.

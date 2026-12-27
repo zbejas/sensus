@@ -45,6 +45,9 @@ Sensus puts the agent *inside* the terminal you already use:
 - **The agent sees your terminal.** cwd, shell, recent output, and git status are context.
   It investigates in a hidden shell without touching your screen, and can type into your
   visible pane on request.
+- **Long work keeps moving.** Background shell jobs wake the chat when they finish, and
+  read-only researcher subagents run in parallel and report back. `Ctrl+B` moves a running
+  hidden command to the background without killing it.
 - **Approvals by default.** Every read, command, write, and MCP call shows an inline card
   (`y`/`n`/`a`) unless you saved an allow rule. The agent can type into your pane, but
   Enter is always confirmed.

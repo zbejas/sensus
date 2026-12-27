@@ -83,6 +83,11 @@ export const MEMORY_WRITE_MAX_BYTES = 64 * 1024
 export const CLOUD_CHAT_IMAGE_MAX_COUNT = 2
 export const CLOUD_CHAT_IMAGE_MAX_BYTES = 1_310_720 // 1.25 MiB
 export const CLOUD_CHAT_IMAGES_MAX_TOTAL_BYTES = 2_621_440 // 2.5 MiB
+/** Cloud chat background-task caps (protocol "chat"). */
+export const CLOUD_CHAT_TASK_MAX_COUNT = 20
+export const CLOUD_CHAT_TASK_TITLE_MAX_CHARS = 200
+export const CLOUD_CHAT_TASK_AGENT_MAX_CHARS = 80
+export const CLOUD_CHAT_TASK_DESCRIPTION_MAX_CHARS = 120
 
 /** One validated cloud chat image, in the local daemon's `chat.send` shape. */
 interface CloudChatImage {
@@ -204,10 +209,122 @@ function boundChatFrameImages(frame: DaemonFrame): boolean {
   return false
 }
 
+const CHAT_TASK_KINDS: ReadonlySet<string> = new Set(["shell", "subagent"])
+const CHAT_TASK_STATUSES: ReadonlySet<string> = new Set(["running", "done", "error", "timedout", "killed"])
+
+/** Strict positive integer (task ids and taskKill params; no flooring). */
+function positiveInteger(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null
+}
+
+function finiteNumber(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null
+}
+
+/** Replace absolute host paths in free-form task strings before transport. */
+function redactHostPaths(text: string): string {
+  return text
+    .replace(/(^|[^A-Za-z0-9._~%/\\-])\/(?!\/)[A-Za-z0-9._~@%+-][^\s"'`)]*/g, "$1[redacted]")
+    .replace(/(^|[^A-Za-z0-9._~%/\\-])[A-Za-z]:\\[^\s"'`)]*/g, "$1[redacted]")
+}
+
+function clipTaskString(text: string, maxChars: number): string {
+  const redacted = redactHostPaths(text)
+  return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted
+}
+
+/** Reduce one daemon background task to the cloud-facing allowlisted fields. */
+function cloudBackgroundTask(raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw)) return null
+  const id = positiveInteger(raw["id"])
+  const kind = raw["kind"]
+  const title = raw["title"]
+  const status = raw["status"]
+  const startedAt = finiteNumber(raw["startedAt"])
+  if (
+    id === null ||
+    typeof kind !== "string" ||
+    !CHAT_TASK_KINDS.has(kind) ||
+    typeof title !== "string" ||
+    typeof status !== "string" ||
+    !CHAT_TASK_STATUSES.has(status) ||
+    startedAt === null
+  ) {
+    return null
+  }
+  const task: Record<string, unknown> = {
+    id,
+    kind,
+    title: clipTaskString(title, CLOUD_CHAT_TASK_TITLE_MAX_CHARS),
+    status,
+    startedAt,
+  }
+  const finishedAt = finiteNumber(raw["finishedAt"])
+  if (finishedAt !== null) task["finishedAt"] = finishedAt
+  if (Object.hasOwn(raw, "exitCode")) {
+    const exitCode = raw["exitCode"]
+    if (exitCode === null) task["exitCode"] = null
+    else {
+      const code = finiteNumber(exitCode)
+      if (code !== null) task["exitCode"] = code
+    }
+  }
+  const agent = raw["agent"]
+  if (typeof agent === "string") task["agent"] = clipTaskString(agent, CLOUD_CHAT_TASK_AGENT_MAX_CHARS)
+  const description = raw["description"]
+  if (typeof description === "string") {
+    task["description"] = clipTaskString(description, CLOUD_CHAT_TASK_DESCRIPTION_MAX_CHARS)
+  }
+  return task
+}
+
+function boundBackgroundTasks(raw: readonly unknown[]): Array<Record<string, unknown>> {
+  const clean: Array<Record<string, unknown>> = []
+  for (const entry of raw) {
+    const task = cloudBackgroundTask(entry)
+    if (task !== null) clean.push(task)
+    if (clean.length >= CLOUD_CHAT_TASK_MAX_COUNT) break
+  }
+  return clean
+}
+
+/** Sanitize `meta.backgroundTasks` in place, keeping every existing meta field. */
+function boundChatMeta(meta: Record<string, unknown>): void {
+  if (Object.hasOwn(meta, "activeJobCount")) {
+    const raw = meta["activeJobCount"]
+    meta["activeJobCount"] = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0
+  }
+  if (!Object.hasOwn(meta, "backgroundTasks")) return
+  const raw = meta["backgroundTasks"]
+  meta["backgroundTasks"] = Array.isArray(raw) ? boundBackgroundTasks(raw) : []
+}
+
+/** Bound chat meta on `chat.meta` and `chat.state.meta` before forwarding. */
+function boundChatFrameMeta(frame: DaemonFrame): boolean {
+  if (frame.type !== "evt") return false
+  if (frame.event === "chat.meta") {
+    const meta = frame["meta"]
+    if (!isRecord(meta)) return false
+    boundChatMeta(meta)
+    return true
+  }
+  if (frame.event === "chat.state") {
+    const state = frame["state"]
+    if (!isRecord(state)) return false
+    const meta = state["meta"]
+    if (!isRecord(meta)) return false
+    boundChatMeta(meta)
+    return true
+  }
+  return false
+}
+
 /** Chat/run stream ops the cloud may send (per chatId, see `streamSend`). */
 const CHAT_STREAM_OPS: ReadonlySet<string> = new Set([
   "chat.send",
   "chat.abort",
+  "chat.background",
+  "chat.taskKill",
   "chat.compact",
   "chat.retry",
   "chat.answerAsk",
@@ -839,6 +956,7 @@ export class RelayBroker {
     }
 
     let normalized: Record<string, unknown>
+    let audit: string | null = null
     switch (op) {
       case "approvals.answer": {
         const callId = optionalString(frame["callId"])
@@ -897,10 +1015,24 @@ export class RelayBroker {
       case "chat.retry":
         normalized = { type: "req", id, op, chatId }
         break
+      case "chat.background":
+        normalized = { type: "req", id, op, chatId }
+        audit = `chat.background forwarded (${chatId})`
+        break
+      case "chat.taskKill": {
+        const taskId = positiveInteger(frame["taskId"])
+        if (taskId === null) {
+          return { ok: false, id, code: "invalid_request", message: "chat.taskKill needs a positive integer taskId" }
+        }
+        normalized = { type: "req", id, op, chatId, taskId }
+        audit = `chat.taskKill forwarded (${chatId}, task ${taskId})`
+        break
+      }
       default:
         return { ok: false, id, code: "blocked_op", message: op }
     }
     this.sendLocal(record, JSON.stringify(normalized), id)
+    if (audit !== null) this.logMutation(audit)
     return { ok: true }
   }
 
@@ -1158,9 +1290,11 @@ export class RelayBroker {
       record.role = frame["role"]
     }
     this.trackChatFrame(record, frame)
-    // Image metadata is host-owned; strip the absolute `path` before it can
-    // reach the cloud, even though the cloud also sanitizes it.
-    const payload = boundChatFrameImages(frame) ? JSON.stringify(frame) : raw
+    // Image metadata and background-task summaries are host-owned; strip
+    // absolute paths and bound the fields before they can reach the cloud.
+    const metaChanged = boundChatFrameMeta(frame)
+    const imagesChanged = boundChatFrameImages(frame)
+    const payload = metaChanged || imagesChanged ? JSON.stringify(frame) : raw
     if (!record.opened) {
       record.pending.push({ raw: payload, frame })
       return
@@ -1357,6 +1491,14 @@ export class RelayBroker {
     if (e instanceof DaemonClientError) return e.code
     if (isRecord(e) && typeof e["code"] === "string") return e["code"]
     return "daemon_error"
+  }
+
+  private logMutation(message: string): void {
+    try {
+      this.opts.onLog?.("info", message)
+    } catch {
+      // logging is best-effort and must never fail the mutation
+    }
   }
 }
 

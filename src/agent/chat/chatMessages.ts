@@ -4,7 +4,7 @@
  * provider I/O) so both the session store and the UI can import it freely.
  */
 
-import type { DiffLine, AgentPane, ToolSpec } from "../tools.ts"
+import type { BackgroundTaskInfo, DiffLine, AgentPane, ToolSpec } from "../tools.ts"
 import type { ChatProvider, UsageInfo } from "../provider/provider.ts"
 import type { ImageAttachment } from "../../core/image.ts"
 import type { SessionFile, ChatRecord } from "../../session/store.ts"
@@ -183,6 +183,9 @@ export type ChatEvent =
   | { kind: "compacting"; compacting: boolean }
   /** A plan card was set or changed (the message carries the whole plan). */
   | { kind: "plan"; message: ChatMessage }
+  /** The background task list changed (started/finished/killed/detached).
+   * Carries the bounded summaries; the daemon also refreshes `chat.meta`. */
+  | { kind: "background-tasks"; tasks: BackgroundTaskInfo[] }
   /** An approval card became pending — the engine is blocked on a decision. */
   | { kind: "approval-request"; callId: string; tool: string; args: Record<string, unknown>; command: string | null; destructive: boolean }
   /** A pending approval was decided (accept/reject) or aborted. */
@@ -285,6 +288,33 @@ export interface ChatSessionDeps {
   /** Extensions event sink (docs/extensions.md): the audit-event stream. A
    * getter so a `/reload` can swap it live. undefined = no events. */
   eventSink?: () => EventSink | undefined
+  /**
+   * Spawn a fresh read-only child chat for the `subagent` tool. Implemented by
+   * ChatHost with the same config/provider/terminal seams and an isolated
+   * transcript file. Optional: without it the tool reports unavailable.
+   */
+  createSubagentChat?: (opts: {
+    agent: string
+    description: string
+    endpoint: string
+    model: string
+    terminal: () => TerminalSnapshotForChat | null
+  }) => SubagentChatHandle | null
+  /**
+   * Internal child-session flag (background read-only subagent): every call
+   * that passes the read-only guard runs without an approval card.
+   */
+  readonlyAutoApprove?: boolean
+}
+
+/** Structural handle on a background subagent's child chat (ChatSession). */
+export interface SubagentChatHandle {
+  setAgentSelection(name: string): void
+  setModelSelection(endpoint: string, model: string): void
+  attachTerminal(get: () => TerminalSnapshotForChat | null): void
+  runBackgroundTask(text: string): Promise<string>
+  abort(reason?: string): void
+  endSession(reason?: string): void
 }
 
 /** Per-server MCP status vocabulary (the status-bar chip's input). */

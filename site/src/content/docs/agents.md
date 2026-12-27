@@ -18,7 +18,8 @@ Sensus ships three, written into `~/.config/sensus/agents/` the first time you r
   hands privileged commands to you; in full-auto it drives the task end-to-end in the hidden
   shell, verifies each step, and finishes with a summary.
 - **scout**: the read-only researcher. It explores your machine and code and reports what it
-  found; changes are refused outright, whatever the approval mode.
+  found; changes are refused outright, whatever the approval mode. Other agents can spawn it
+  as a background read-only subagent to parallelize research.
 - **ask**: the read-only answerer. It answers the question you asked — briefly, with the
   evidence next to the claim — and says so when it could not confirm. It reads your notes
   and machine map but changes nothing; if the answer is a change, it shows you the exact
@@ -53,7 +54,7 @@ takes effect on the next message.
 | `skills` | Which skills the agent may see and load. Absent, empty, or `["*"]` means all. |
 | `sudoPrompt` | How sudo is handled: `ask` (the default, where the agent hands the command to you), `popup` (Sensus asks for the password in a popup and retries), or `auto` (popup in full-auto, ask in confirm). |
 | `shell` | The preferred shell: `session` for your visible terminal, `background` for the hidden shell, or `auto` for no preference. |
-| `readonly` | `true` makes the agent read-only: edits, memory writes, typing into your terminal, and mutating shell commands are refused outright, whatever the approval mode. Reading notes and the machine map still works. |
+| `readonly` | `true` makes the agent read-only: edits, memory writes, typing into your terminal, spawning subagents (only `readonly` agents can be spawned), and mutating shell commands are refused outright, whatever the approval mode. Reading notes and the machine map still works. |
 
 Unknown fields are ignored with a warning. A minimal custom agent looks like this:
 

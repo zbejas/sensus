@@ -658,6 +658,7 @@ describe("daemon chat meta (P4c-ii)", () => {
         isWorking: false,
         compacting: false,
         activeJobCount: 0,
+        backgroundTasks: [],
         streamingSince: 0,
         mcpEnabled: true,
         trustPatterns: [],
@@ -690,6 +691,63 @@ describe("daemon chat meta (P4c-ii)", () => {
         mark,
       )
       expect((changed.meta as Frame).effortSetting).toBe("high")
+    } finally {
+      client.close()
+      daemon.cleanup()
+    }
+  }, 30000)
+
+  test("chat.background detaches a running hidden command and chat.taskKill stops it (meta tracks tasks)", async () => {
+    const daemon = await startTestDaemon()
+    const client = new WsTestClient(wsUrl(daemon.result.tcp.port), auth)
+    try {
+      await client.open
+      await client.event("hello")
+      const opened = await client.request("chat.open", {})
+      const chatId = String((opened.result as Frame).chatId)
+
+      // Start a gated foreground command, approve it, then move it to the
+      // background through the new WS op.
+      const reqMark = client.mark()
+      expect((await client.request("chat.send", { chatId, text: "cmd:sleep 30; echo SHOULD-NOT-RUN" })).ok).toBe(true)
+      const request = await client.event("approvals.request", (f) => f.chatId === chatId, reqMark)
+      expect((await client.request("approvals.answer", { chatId, callId: String(request.callId), action: "accept" })).ok).toBe(true)
+      let detach: Frame | null = null
+      for (let i = 0; i < 60; i++) {
+        detach = await client.request("chat.background", { chatId })
+        if (detach.ok === true) break
+        await Bun.sleep(25)
+      }
+      expect(detach?.ok).toBe(true)
+      const jobId = (detach!.result as Frame).jobId as number
+      expect(typeof jobId).toBe("number")
+
+      const taskMark = client.mark()
+      const runningMeta = await client.event(
+        "chat.meta",
+        (f) =>
+          f.chatId === chatId &&
+          Array.isArray((f.meta as Frame).backgroundTasks) &&
+          ((f.meta as Frame).backgroundTasks as Frame[]).some((t) => t.id === jobId && t.kind === "shell" && t.status === "running"),
+        taskMark,
+      )
+      expect((runningMeta.meta as Frame).activeJobCount).toBeGreaterThanOrEqual(1)
+      expect(((runningMeta.meta as Frame).backgroundTasks as Frame[])[0]?.owner).toBeUndefined()
+
+      const kill = await client.request("chat.taskKill", { chatId, taskId: jobId })
+      expect(kill.ok).toBe(true)
+      const settledMeta = await client.event(
+        "chat.meta",
+        (f) =>
+          f.chatId === chatId &&
+          Array.isArray((f.meta as Frame).backgroundTasks) &&
+          ((f.meta as Frame).backgroundTasks as Frame[]).every((t) => t.id !== jobId || t.status !== "running"),
+        taskMark,
+      )
+      expect((settledMeta.meta as Frame).backgroundTasks as Frame[]).toBeDefined()
+      expect((await client.request("chat.taskKill", { chatId, taskId: jobId })).error).toBe("task_not_found")
+      expect((await client.request("chat.background", { chatId })).error).toBe("no_running_foreground_command")
+      expect((await client.request("chat.taskKill", { chatId, taskId: 0 })).error).toBe("invalid_request")
     } finally {
       client.close()
       daemon.cleanup()

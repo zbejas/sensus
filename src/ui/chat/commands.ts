@@ -110,6 +110,13 @@ export function createCommandDispatch(deps: CommandDeps): CommandDispatch {
       case "paste-image":
         deps.paste()
         return
+      case "background-command": {
+        const chat = deps.activeChat()
+        if (chat === null || !chat.backgroundForegroundShell()) {
+          store.showToast("no running foreground command to background", "warn", 2500)
+        }
+        return
+      }
       default: {
         const n = Number(action.slice(4))
         const target = tabAtPosition(

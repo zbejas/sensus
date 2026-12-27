@@ -171,6 +171,29 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     type: "function",
     function: {
+      name: "subagent",
+      description:
+        "Spawn a read-only background subagent task (fresh context, isolated child session) or " +
+        "manage one. The task starts detached, returns a task id immediately, and its final " +
+        "answer arrives automatically as a background-result message when it finishes — keep " +
+        "working in the meantime, and spawn several independent tasks together to parallelize " +
+        "research. Only agents marked readonly (for example scout or ask) can be spawned; the " +
+        "read-only guard is enforced in the execution layer. Use `task` + `kill: true` to stop one.",
+      parameters: obj(
+        {
+          agent: { type: "string", description: "Read-only agent name (scout, ask, or a custom readonly agent)." },
+          prompt: { type: "string", description: "The complete task prompt for the child agent." },
+          description: { type: "string", description: "Short label shown in the background-task UI/context." },
+          task: { type: "number", description: "Existing subagent task id to target (with kill)." },
+          kill: { type: "boolean", description: "With task: cancel that background subagent task." },
+        },
+        [],
+      ),
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "memory",
       description:
         "Maintain your long-term memory. MEMORY.md is always in your system prompt; HOST.md (the " +

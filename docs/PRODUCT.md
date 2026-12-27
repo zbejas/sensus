@@ -65,8 +65,9 @@ sensus back at a plain prompt with nothing to clean up.
 
 - Real terminal pane on a native PTY: interactive shell, full-color VT rendering,
   scrollback, mouse passthrough, resize, per-tab sessions.
-- Agent chat with a real tool loop: hidden shell, visible-shell typing, file read/edit/
-  write, scrollback, `ask_user`, and MCP tools.
+- Agent chat with a real tool loop: hidden shell with detachable background jobs, read-only
+  background subagents, visible-shell typing, file read/edit/write, scrollback, `ask_user`,
+  and MCP tools.
 - Approval gates by default (`confirm`): every tool call — reads, commands, writes, MCP —
   shows an inline card unless you saved an allow rule; pane typing runs free, but every
   Enter is confirmed.

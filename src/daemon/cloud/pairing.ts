@@ -104,7 +104,7 @@ export async function whoami(
 }
 
 /** Features a cloud config profile may deny (protocol "Cloud config profiles"). */
-export const CONNECTOR_CONFIG_FEATURES = ["transcript.read", "transcript.delete", "memory.read", "memory.write"] as const
+export const CONNECTOR_CONFIG_FEATURES = ["transcript.read", "transcript.delete", "memory.read", "memory.write", "daemon.update", "chat.tasks"] as const
 export type ConnectorConfigFeature = (typeof CONNECTOR_CONFIG_FEATURES)[number]
 export type ConnectorChatApproval = "inherit" | "confirm"
 export type ConnectorConductorApproval = "inherit" | "off" | "no-destructive"

@@ -5,7 +5,7 @@ User guide: https://sensus.sh/docs/how-it-works/
 ## Overview
 
 The agent harness connects each tab's chat session to a configured model endpoint and runs a
-sequential tool loop on top of it. It owns the provider seam, the core tools and their
+tool loop on top of it (independent safe calls in a bounded parallel pool; ordered results). It owns the provider seam, the core tools and their
 approval gates, terminal context injection, context compaction, the system prompt, and the
 streaming display. One tab is one PTY shell and one chat session, hosted by the daemon; the
 harness is headless (`src/engine/index.ts` is the frozen engine surface, IF1) and the TUI
@@ -89,7 +89,7 @@ user sends
 3. provider.stream(system prompt + history + tools)   → agent-providers.md
    │
    ├─ finish: tool_calls → 4. gate each call           → agent-approvals.md
-   │                       5. execute the calls in order → agent-tools.md
+   │                       5. execute calls (bounded parallel if all safe) → agent-tools.md
    │                       6. append assistant + results, loop to 3
    │
    └─ finish: stop → stream the answer to the sidebar   → agent-prompt.md
@@ -144,8 +144,10 @@ next agent). Every switch toasts.
 
 ## Scope & deliberate absences
 
-- **Agents are postures, not subagents** — selecting an agent never launches a child
-  session; one tab is one shell and one chat ([`agents.md`](agents.md)).
+- **Agent selection is a posture, not a process**: picking an agent never launches a
+  child session; one tab is still one shell and one chat. Child sessions exist only via the
+  explicit `subagent` tool and must be `readonly` agents ([`agents.md`](agents.md),
+  [`agent-loop.md`](agent-loop.md)).
 - **No Code Mode / `execute` tool** — tool composition is not sandboxed JavaScript.
 - **No web fetch/search tools** — `web_fetch` is explicitly open in
   [`roadmap.md`](roadmap.md).

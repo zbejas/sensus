@@ -57,6 +57,10 @@
       "summary": "List the available skills with their one-line descriptions."
     },
     {
+      "name": "subagent",
+      "summary": "Spawn a read-only background subagent task (fresh context, isolated child session) or manage one."
+    },
+    {
       "name": "view_image",
       "summary": "Look at an image FILE on this machine (png, jpeg, webp, gif): screenshots, diagrams, photos."
     },

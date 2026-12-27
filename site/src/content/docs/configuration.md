@@ -196,7 +196,7 @@ The settings screen edits the list as comma-separated text. Prefixes are offered
 
 | Key | Meaning |
 |---|---|
-| `tool` | The tool to match: `shell_background`, `shell_session`, `read_file`, `edit_file`, `write_file`, `view_image`, `memory`, `session_search`, `host_scan`, an MCP tool as `mcp__<server>__<tool>`, or `*` for any. |
+| `tool` | The tool to match: `shell_background`, `shell_session`, `read_file`, `edit_file`, `write_file`, `view_image`, `subagent`, `memory`, `session_search`, `host_scan`, an MCP tool as `mcp__<server>__<tool>`, or `*` for any. |
 | `pattern` | Optional glob (`*` matches any run, `?` matches one character) matched against the shell command, the text typed into your terminal, or the target file path. Omit it to match any. |
 | `action` | `allow` (run without asking), `ask` (show a card), or `deny` (never run). |
 

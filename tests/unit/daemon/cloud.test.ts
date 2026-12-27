@@ -7,8 +7,13 @@ import { describe, expect, test } from "bun:test"
 import { NoopEventSink, MemoryStore } from "../../../src/engine/index.ts"
 import { createDaemonApp, type DaemonInfo } from "../../../src/daemon/index.ts"
 import {
+  BLOCKED_OPS,
   CLOUD_CHAT_IMAGE_MAX_BYTES,
   CLOUD_CHAT_IMAGE_MAX_COUNT,
+  CLOUD_CHAT_TASK_AGENT_MAX_CHARS,
+  CLOUD_CHAT_TASK_DESCRIPTION_MAX_CHARS,
+  CLOUD_CHAT_TASK_MAX_COUNT,
+  CLOUD_CHAT_TASK_TITLE_MAX_CHARS,
   RelayBroker,
 } from "../../../src/daemon/cloud/broker.ts"
 import type { ConnectorToCloud } from "../../../src/daemon/cloud/protocol.ts"
@@ -388,6 +393,181 @@ describe("cloud chat images", () => {
   })
 })
 
+describe("cloud chat background tasks", () => {
+  test("bounds and sanitizes backgroundTasks on chat.meta and chat.state.meta", async () => {
+    const { client, emitted } = await chatImageHarness()
+    const validTasks = Array.from({ length: CLOUD_CHAT_TASK_MAX_COUNT + 5 }, (_, index) => ({
+      id: index + 1,
+      kind: index % 2 === 0 ? "shell" : "subagent",
+      title: `echo /home/tester/secret/${index} ${"x".repeat(300)}`,
+      status: index === 0 ? "running" : "done",
+      startedAt: 1_000 + index,
+      ...(index === 0 ? {} : { finishedAt: 2_000 + index }),
+      exitCode: index === 0 ? null : 0,
+      owner: "owner-secret",
+      agent: `agent /home/tester/${"a".repeat(120)}`,
+      description: `/home/tester/.config/sensus/${"d".repeat(300)}`,
+      path: "/home/tester/.config/sensus/extra",
+      unknown: "drop-me",
+    }))
+    const malformed = [
+      { id: 0, kind: "shell", title: "bad id", status: "running", startedAt: 1 },
+      { id: 99, kind: "shell", title: "bad status", status: "bogus", startedAt: 1 },
+      { id: 100, kind: "process", title: "bad kind", status: "running", startedAt: 1 },
+      { id: 101, kind: "shell", title: "bad startedAt", status: "running", startedAt: Number.NaN },
+    ]
+    const meta = {
+      selectedModel: "main@model",
+      activeJobCount: 3,
+      backgroundTasks: [...malformed, ...validTasks],
+      sessionTitle: "keep me",
+    }
+    client.emit({ type: "evt", event: "chat.meta", chatId: "chat_1", meta })
+    client.emit({
+      type: "evt",
+      event: "chat.state",
+      chatId: "chat_1",
+      state: {
+        messages: [],
+        status: "idle",
+        meta: {
+          ...meta,
+          backgroundTasks: [
+            {
+              id: 7,
+              kind: "subagent",
+              title: "read /etc/passwd",
+              status: "killed",
+              startedAt: 5,
+              finishedAt: 6,
+              exitCode: null,
+              owner: "owner-secret",
+              extra: "drop-me",
+            },
+          ],
+        },
+      },
+    })
+    client.emit({
+      type: "evt",
+      event: "chat.meta",
+      chatId: "chat_1",
+      meta: { activeJobCount: 1, backgroundTasks: "not-an-array", sessionTitle: "still here" },
+    })
+
+    const frames = emitted.filter((frame) => frame.t === "stream.frame") as Array<Extract<ConnectorToCloud, { t: "stream.frame" }>>
+    const payloads = frames.map((frame) => JSON.parse(frame.data) as Record<string, unknown>)
+    const chatMeta = payloads[0]?.["meta"] as Record<string, unknown>
+    expect(chatMeta["selectedModel"]).toBe("main@model")
+    expect(chatMeta["sessionTitle"]).toBe("keep me")
+    expect(chatMeta["activeJobCount"]).toBe(3)
+    const tasks = chatMeta["backgroundTasks"] as Array<Record<string, unknown>>
+    expect(tasks).toHaveLength(CLOUD_CHAT_TASK_MAX_COUNT)
+    expect(tasks.map((task) => task["id"])).toEqual(Array.from({ length: CLOUD_CHAT_TASK_MAX_COUNT }, (_, index) => index + 1))
+    const first = tasks[0]!
+    expect(first).toMatchObject({ id: 1, kind: "shell", status: "running", startedAt: 1_000, exitCode: null })
+    expect(Object.hasOwn(first, "finishedAt")).toBe(false)
+    expect((first["title"] as string).length).toBeLessThanOrEqual(CLOUD_CHAT_TASK_TITLE_MAX_CHARS)
+    expect((first["agent"] as string).length).toBeLessThanOrEqual(CLOUD_CHAT_TASK_AGENT_MAX_CHARS)
+    expect((first["description"] as string).length).toBeLessThanOrEqual(CLOUD_CHAT_TASK_DESCRIPTION_MAX_CHARS)
+    for (const key of ["owner", "path", "unknown"]) expect(Object.hasOwn(first, key)).toBe(false)
+
+    const state = payloads[1]?.["state"] as { meta: Record<string, unknown> }
+    expect(state.meta["activeJobCount"]).toBe(3)
+    const stateTasks = state.meta["backgroundTasks"] as Array<Record<string, unknown>>
+    expect(stateTasks).toHaveLength(1)
+    expect(stateTasks[0]).toMatchObject({ id: 7, kind: "subagent", status: "killed", startedAt: 5, finishedAt: 6, exitCode: null })
+    expect(stateTasks[0]?.["title"]).toBe("read [redacted]")
+    expect(Object.hasOwn(stateTasks[0]!, "owner")).toBe(false)
+    expect(Object.hasOwn(stateTasks[0]!, "extra")).toBe(false)
+
+    const invalidMeta = payloads[2]?.["meta"] as Record<string, unknown>
+    expect(invalidMeta["backgroundTasks"]).toEqual([])
+    expect(invalidMeta["activeJobCount"]).toBe(1)
+    expect(invalidMeta["sessionTitle"]).toBe("still here")
+
+    const serialized = JSON.stringify(payloads)
+    expect(serialized).not.toContain("/home/tester")
+    expect(serialized).not.toContain("/etc/passwd")
+    expect(serialized).not.toContain("owner-secret")
+    expect(serialized).not.toContain("drop-me")
+  })
+
+  test("forwards chat.background and chat.taskKill with normalized frames and audit logs", async () => {
+    const logs: string[] = []
+    const client = new FakeLocalDaemon()
+    const broker = new RelayBroker({
+      policy: { ...defaultPolicy(), scopes: ["view", "chat"] },
+      discover: async () => ({ ok: false, code: "daemon_socket_missing", message: "not running", state: "stopped" }),
+      dataDir: "/nonexistent-cloud-tasks",
+      clientFactory: () => client,
+      onLog: (_level, message) => logs.push(message),
+    })
+    const opened = await broker.openStream("stream-1", "chat", { chatId: "chat_1" }, () => {})
+    expect(opened.ok).toBe(true)
+    expect(BLOCKED_OPS.has("chat.background")).toBe(false)
+    expect(BLOCKED_OPS.has("chat.taskKill")).toBe(false)
+
+    expect(
+      broker.streamSend(
+        "stream-1",
+        JSON.stringify({ type: "req", id: "r1", op: "chat.background", chatId: "chat_1", text: "secret command" }),
+      ),
+    ).toEqual({ ok: true })
+    expect(forwarded(broker, client)).toEqual({ type: "req", id: "r1", op: "chat.background", chatId: "chat_1" })
+
+    expect(
+      broker.streamSend(
+        "stream-1",
+        JSON.stringify({
+          type: "req",
+          id: "r2",
+          op: "chat.taskKill",
+          chatId: "chat_1",
+          taskId: 7,
+          command: "secret command",
+        }),
+      ),
+    ).toEqual({ ok: true })
+    expect(forwarded(broker, client)).toEqual({ type: "req", id: "r2", op: "chat.taskKill", chatId: "chat_1", taskId: 7 })
+    expect(logs.some((line) => line.includes("chat.background"))).toBe(true)
+    expect(logs.some((line) => line.includes("chat.taskKill"))).toBe(true)
+    expect(logs.join("\n")).not.toContain("secret command")
+  })
+
+  test("refuses mismatched chat ids, unknown ops, invalid task ids, and missing scopes", async () => {
+    const { broker, client } = await chatImageHarness()
+    const send = (op: string, extra: Record<string, unknown> = {}): ReturnType<RelayBroker["streamSend"]> =>
+      broker.streamSend("stream-1", JSON.stringify({ type: "req", id: "r1", op, chatId: "chat_1", ...extra }))
+
+    expect(send("chat.background", { chatId: "chat_2" })).toMatchObject({ ok: false, code: "invalid_request" })
+    expect(send("chat.nope")).toMatchObject({ ok: false, code: "blocked_op" })
+    for (const taskId of [0, -1, 1.5, "7", null, undefined]) {
+      const frame: Record<string, unknown> = { type: "req", id: "r1", op: "chat.taskKill", chatId: "chat_1" }
+      if (taskId !== undefined) frame["taskId"] = taskId
+      expect(broker.streamSend("stream-1", JSON.stringify(frame))).toMatchObject({ ok: false, code: "invalid_request" })
+    }
+    expect(client.sent).toHaveLength(0)
+
+    const noChat = new FakeLocalDaemon()
+    const denied = new RelayBroker({
+      policy: { ...defaultPolicy(), scopes: ["view"] },
+      discover: async () => ({ ok: false, code: "daemon_socket_missing", message: "not running", state: "stopped" }),
+      dataDir: "/nonexistent-cloud-tasks",
+      clientFactory: () => noChat,
+    })
+    const opened = await denied.openStream("stream-1", "chat", { chatId: "chat_1" }, () => {})
+    expect(opened.ok).toBe(true)
+    expect(
+      denied.streamSend("stream-1", JSON.stringify({ type: "req", id: "r1", op: "chat.background", chatId: "chat_1" })),
+    ).toMatchObject({ ok: false, code: "scope_required", message: "chat" })
+    expect(
+      denied.streamSend("stream-1", JSON.stringify({ type: "req", id: "r2", op: "chat.taskKill", chatId: "chat_1", taskId: 1 })),
+    ).toMatchObject({ ok: false, code: "scope_required", message: "chat" })
+    expect(noChat.sent).toHaveLength(0)
+  })
+})
+
 describe("cloud run approval", () => {
   test("applies full-auto and confirm with the host slash command before the prompt", async () => {
     const fullAuto = runHarness()
@@ -630,6 +810,11 @@ describe("cloud tunnel daemon.update advertisement", () => {
 
     const disabled = await helloFeatures({ ...defaultPolicy(), scopes: ["view", "control"], updateDaemon: false })
     expect(disabled).not.toContain("daemon.update")
+  })
+
+  test("advertises chat.tasks unconditionally", async () => {
+    const features = await helloFeatures({ ...defaultPolicy(), scopes: ["view"] })
+    expect(features).toContain("chat.tasks")
   })
 })
 

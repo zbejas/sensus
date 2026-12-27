@@ -20,7 +20,9 @@ replies and reasoning, tool calls, and checkpoints. A few details matter:
   that session continues from the rewind point; the discarded turns don't come back.
 
 Transcripts can contain command output, so treat them like your shell history. They're stored
-with owner-only permissions.
+with owner-only permissions, and Sensus redacts recognized credentials from new transcripts
+and session events as they are written. To clean existing local transcripts and logs, run
+`sensus scrub` (see [CLI](/docs/cli/)).
 
 ## Detach and come back
 

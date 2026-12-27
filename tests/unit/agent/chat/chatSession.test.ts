@@ -3157,6 +3157,43 @@ describe("compaction progress (docs/agent.md 'Streaming display')", () => {
 })
 
 describe("undo + audit (docs/agent.md)", () => {
+  test("/undo refuses a flagged redacted snapshot instead of writing placeholders back", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sensus-undo-redacted-"))
+    try {
+      const target = join(dir, "f.txt")
+      writeFileSync(target, "CURRENT", "utf8")
+      const entries: AuditEntry[] = [
+        {
+          ts: 1,
+          session: "s",
+          kind: "file",
+          tool: "write_file",
+          summary: target,
+          ok: true,
+          path: target,
+          before: "[redacted]",
+          beforeRedacted: true,
+        },
+      ]
+      const state: { undone: number | null } = { undone: null }
+      const audit: AuditBridge = {
+        record: (e) => entries.push({ ...e, session: "s" }),
+        lastUndoable: () => entries.filter((e) => e.kind === "file" && e.undone !== true).at(-1) ?? null,
+        markUndone: (ts) => {
+          state.undone = ts
+        },
+        recent: (n = 20) => entries.slice(Math.max(0, entries.length - n)),
+      }
+      const h = makeSession([], { audit })
+      h.chat.handleInput("/undo")
+      expect(readFileSync(target, "utf8")).toBe("CURRENT")
+      expect(state.undone).toBeNull()
+      expect(h.toasts.some((t) => t.level === "error" && t.message.includes("redacted"))).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("/undo restores the last recorded file write; /audit lists recent entries", () => {
     const dir = mkdtempSync(join(tmpdir(), "sensus-undo-"))
     try {
@@ -3481,5 +3518,113 @@ describe("ChatSession busy sends (steer / queue)", () => {
       "steered reply",
     ])
     expect(h.chat.accessors.busyPending()).toEqual({ steer: 0, queue: 0 })
+  })
+
+  test("steerActive never starts an idle turn, bypasses busySend=queue, skips prompts, and drops on abort", async () => {
+    // Idle / no controller: false, no request, no message, no turn.
+    const idle = makeSession([{ kind: "stop", text: "should not run" }])
+    expect(idle.chat.steerActive("Timebox nearly up.")).toBe(false)
+    await Bun.sleep(20)
+    expect(idle.provider.requests).toHaveLength(0)
+    expect(messages(idle)).toEqual([])
+
+    // Active turn with busySend=queue still steers directly (not queued).
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const queued = makeSession([
+      { kind: "stop", text: "first reply", gate },
+      { kind: "stop", text: "wrap reply" },
+    ])
+    queued.config.chat.busySend = "queue"
+    expect(queued.chat.handleInput("first question")).toBe("sent")
+    await until(() => queued.provider.requests.length >= 1 && status(queued) === "streaming", 5000, "streaming")
+    expect(queued.chat.steerActive("Timebox nearly up.")).toBe(true)
+    expect(queued.chat.accessors.busyPending()).toEqual({ steer: 1, queue: 0 })
+    release()
+    await until(() => status(queued) === "idle", 5000, "idle")
+    expect(queued.provider.requests).toHaveLength(2)
+    expect(queued.provider.requests[1]?.messages.some((m) => m.content === "Timebox nearly up.")).toBe(true)
+    expect(messages(queued).map((m) => m.content)).toEqual([
+      "first question",
+      "first reply",
+      "Timebox nearly up.",
+      "wrap reply",
+    ])
+
+    // Pending approval / plan: skip safely (no steer accepted).
+    const approval = makeSession([
+      { kind: "tool_calls", calls: [call("shell_background", { command: "echo PENDING" })] },
+      { kind: "stop", text: "never" },
+    ])
+    approval.chat.handleInput("go")
+    await until(() => approval.chat.pendingApproval() !== null, 5000, "pending approval")
+    expect(approval.chat.steerActive("Timebox nearly up.")).toBe(false)
+    expect(approval.chat.accessors.busyPending()).toEqual({ steer: 0, queue: 0 })
+    approval.chat.abort()
+    await until(() => status(approval) === "idle", 5000, "approval idle")
+
+    const plan = makeSession([
+      {
+        kind: "tool_calls",
+        calls: [
+          call("shell_background", { command: "echo ONE" }, "p1"),
+          call("shell_background", { command: "echo TWO" }, "p2"),
+        ],
+      },
+      { kind: "stop", text: "never" },
+    ])
+    plan.chat.handleInput("go")
+    await until(() => plan.chat.pendingPlan() !== null, 5000, "pending plan")
+    expect(plan.chat.steerActive("Timebox nearly up.")).toBe(false)
+    plan.chat.abort()
+    await until(() => status(plan) === "idle", 5000, "plan idle")
+
+    // A pending sudo prompt blocks steering directly (no steer accepted while waiting).
+    const sudoGate: { release: ((password: string | null) => void) | null } = { release: null }
+    let sudoAsked = false
+    const pane: PaneStub = {
+      sendKeys: async () => {},
+      captureScrollbackRaw: async () => "",
+    }
+    const sudo = makeSession(
+      [
+        { kind: "tool_calls", calls: [call("shell_session", { text: "sudo whoami", enter: true })] },
+        { kind: "stop", text: "never" },
+      ],
+      {
+        pane,
+        requestSudo: () => {
+          sudoAsked = true
+          return new Promise<string | null>((resolve) => (sudoGate.release = resolve))
+        },
+      },
+    )
+    sudo.chat.handleInput("go")
+    await until(() => sudo.chat.pendingApproval() !== null, 5000, "sudo approval pending")
+    sudo.chat.resolveCard(sudo.chat.pendingApproval()!.callId, "accept")
+    await until(() => sudoAsked, 5000, "sudo prompt pending")
+    expect(sudo.chat.steerActive("Timebox nearly up.")).toBe(false)
+    expect(sudo.chat.accessors.busyPending()).toEqual({ steer: 0, queue: 0 })
+    sudo.chat.abort()
+    sudoGate.release?.(null)
+    await until(() => status(sudo) === "idle", 8000, "sudo idle")
+
+    // An undrained internal steer is dropped on abort, not re-dispatched as a fresh turn.
+    let releaseAbort!: () => void
+    const abortGate = new Promise<void>((r) => (releaseAbort = r))
+    const aborted = makeSession([
+      { kind: "stop", text: "first reply", gate: abortGate },
+      { kind: "stop", text: "must not run" },
+    ])
+    expect(aborted.chat.handleInput("first question")).toBe("sent")
+    await until(() => aborted.provider.requests.length >= 1 && status(aborted) === "streaming", 5000, "abort streaming")
+    expect(aborted.chat.steerActive("Timebox nearly up.")).toBe(true)
+    aborted.chat.abort()
+    releaseAbort()
+    await until(() => status(aborted) === "idle", 5000, "abort idle")
+    await Bun.sleep(20)
+    expect(aborted.provider.requests).toHaveLength(1)
+    expect(aborted.chat.accessors.busyPending()).toEqual({ steer: 0, queue: 0 })
+    expect(messages(aborted).some((m) => m.content === "Timebox nearly up.")).toBe(false)
   })
 })

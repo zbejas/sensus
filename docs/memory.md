@@ -26,7 +26,10 @@ frozen per-session injection, and a management surface.
 
 Location helpers live in `src/config/config.ts` (`memoryDir(home)`, `SENSUS_HOME`
 redirects). The store itself is `src/agent/memory/store.ts`; types are in
-`src/agent/memory/types.ts`; the safety scans are in `src/agent/memory/safety.ts`.
+`src/agent/memory/types.ts`; the safety scans are in `src/agent/memory/safety.ts`. Secret
+detection and redaction delegate to the shared `src/core/redact.ts` module, so memory,
+`host_scan`, logs, sessions, events and audit share the same rules; the injection scan
+stays memory-local.
 
 ## Cache discipline (frozen snapshot)
 
@@ -138,8 +141,10 @@ session's frozen snapshot (see "Cache discipline").
 ## Safety
 
 - **Secret refusal**: writes that look like API keys, tokens, passwords, JWTs or private
-  keys are refused when `memory.redactSecrets` is true (default). `host_scan` output is
-  redacted before it is returned.
+  keys are refused when `memory.redactSecrets` is true (default). Secret detection and
+  `host_scan` redaction delegate to the shared `src/core/redact.ts` redactor (secret
+  assignments, auth headers, URL credentials, PEM/SSH key blocks, provider token shapes,
+  long high-entropy strings). `host_scan` output is redacted before it is returned.
 - **Injection scan**: instruction-override/exfiltration phrasing and invisible/bidi-control
   Unicode are refused because memory text is injected into the system prompt.
 - **Audit history**: every successful write appends a compact before/after record to

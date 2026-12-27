@@ -75,6 +75,14 @@ export interface DaemonToast {
  * P4a gap 2). Mirrors the engine's own return union exactly. */
 export type ChatSendMode = "sent" | "empty" | "busy" | "steered" | "queued"
 
+/**
+ * Host-authored wrap-up instruction for a cloud run approaching its deadline
+ * (docs/auth.md "Runs"). Fixed text, never cloud-supplied; the local-only
+ * `chat.wrapUp` op steers an active controller without creating a new turn.
+ */
+export const RUN_WRAP_UP_TEXT =
+  "Timebox nearly up. Stop starting new commands; report what is done, what remains, and current state now."
+
 /** The frozen `chat.send` result: `accepted` is true for the modes that
  * actually took the input (`sent`/`steered`/`queued`), false for
  * `empty`/`busy`. A type alias (not an interface) so it stays assignable to the
@@ -528,6 +536,24 @@ export class ChatRegistry {
     const accepted = mode === "sent" || mode === "steered" || mode === "queued"
     this.emitMeta(record)
     return { ok: true, result: { accepted, mode } }
+  }
+
+  /** Send the host wrap-up signal to an ACTIVE turn, if any. Local-only:
+   * never exposed over the cloud tunnel, never starts a generation, and skips
+   * safely while blocked on a prompt or when idle/controller-less. */
+  wrapUp(chatId: string): ChatOpResult<{ steered: boolean }> {
+    const record = this.records.get(chatId)
+    if (record === undefined) return { ok: false, error: "chat_not_found" }
+    if (record.pendingSudo !== null) return { ok: true, result: { steered: false } }
+    let steered = false
+    try {
+      steered = record.chat.steerActive(RUN_WRAP_UP_TEXT)
+    } catch (e) {
+      log.debug("wrapUp failed", { err: e, chatId })
+      steered = false
+    }
+    if (steered) this.emitMeta(record)
+    return { ok: true, result: { steered } }
   }
 
   /** Abort the generation (Esc); any pending sudo prompt resolves declined. */

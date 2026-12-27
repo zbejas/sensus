@@ -316,6 +316,15 @@ content for undo), memory writes, and gated shell commands. `ChatHost` owns the 
 binds it per session; `ChatSession` records entries in the tool loop. The log is bounded
 (newest 2000 kept) and best-effort — a failing disk never breaks the action.
 
+Every entry is redacted by `redactAuditEntry` before serialization: `summary`, `path`,
+`before` snapshots and unknown fields go through the shared redactor (structural fields
+`ts`, `session`, `kind`, `tool`, `ok`, tombstones stay untouched). A redacted `before`
+snapshot is flagged `beforeRedacted: true` (a redacted `path` sets `pathRedacted: true`),
+and `lastUndoable()` skips flagged entries. `/undo` defensively refuses a flagged entry
+rather than writing `[redacted]` placeholders back into the file; clean entries remain
+undoable. The heuristic can miss novel secret shapes, so scrub old audit files with
+`sensus scrub` if needed.
+
 - `/undo` restores the most recent recorded file write (recreates the file, or deletes it
   when it did not exist before) and tombstones that entry so the next `/undo` moves further
   back.

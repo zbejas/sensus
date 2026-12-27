@@ -36,7 +36,7 @@ an AI agent chat sidebar on the right, started by running `sensus` from a shell
 | [`terminal-layer.md`](terminal-layer.md) | Terminal engine spec: native PTY, embedded VT renderable, scanner, input/focus, scrollback, adaptive pane palette, death |
 | [`keybindings.md`](keybindings.md) | Keymap, Ctrl+A prefix, slash autocomplete, command menu, click targets, overlays |
 | [`ui.md`](ui.md) | Solid view layer: components, stores, chat rendering, toasts, overlays |
-| [`operations.md`](operations.md) | CLI, setup wizard, install, build & ship, persistence, lifecycle |
+| [`operations.md`](operations.md) | CLI, setup wizard, install, build & ship, persistence, `sensus scrub`, lifecycle |
 | [`events.md`](events.md) | Instance identity (`instance.json`) + the durable event log (schema v1), no-egress guarantee |
 | [`triggers.md`](triggers.md) | Local condition triggers: the `triggers` rules, `triggers.jsonl`, `sensus triggers tail`, the persistent service |
 | [`daemon-api.md`](daemon-api.md) | The `sensus daemon` (worker): REST surface, auth, error shape, runtime/lifecycle (REST reference: Scalar at `/openapi`, generated from `src/daemon/apiSchemas.ts`) |

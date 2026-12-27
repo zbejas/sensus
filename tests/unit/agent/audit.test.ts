@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AuditLog } from "../../../src/agent/audit.ts"
@@ -65,5 +65,51 @@ describe("AuditLog", () => {
     })
     const bad = new AuditLog({ path: "/nonexistent-dir-xyz/audit.jsonl" })
     expect(() => bad.record(fileEntry(1, "x"))).not.toThrow()
+  })
+
+  test("secrets in audit text and before snapshots are redacted; redacted snapshots are not undoable", () => {
+    withLog((log, path) => {
+      const entryWithExtra: Parameters<typeof log.record>[0] & { token?: string } = {
+        ts: 1,
+        session: "inst",
+        kind: "file",
+        tool: "write_file",
+        summary: "token=abc123 /tmp/api_key=sk-abcdefghijklmnop",
+        ok: true,
+        path: "/tmp/file?token=tok123",
+        before: "API_KEY=sk-abcdefghijklmnop\nAuthorization: Bearer topsecret-xyz\nplain line\n",
+        token: "unknown-field-secret",
+      }
+      log.record(entryWithExtra)
+      const raw = readFileSync(path, "utf8")
+      for (const leak of ["abc123", "sk-abcdefghijklmnop", "tok123", "topsecret-xyz", "unknown-field-secret"]) {
+        expect(raw).not.toContain(leak)
+      }
+      const parsedEntry = JSON.parse(raw.trim()) as Record<string, unknown>
+      expect(parsedEntry["token"]).toBe("[redacted]")
+      const entry = JSON.parse(raw.trim()) as Record<string, unknown>
+      expect(entry["before"]).toContain("[redacted]")
+      expect(entry["before"]).toContain("plain line")
+      expect(entry["beforeRedacted"]).toBe(true)
+      expect(entry["pathRedacted"]).toBe(true)
+      expect(log.recent(1)[0]?.beforeRedacted).toBe(true)
+      // A redacted snapshot must never be returned as undoable.
+      expect(log.lastUndoable()).toBeNull()
+      // A clean file write remains undoable and is not flagged.
+      log.record({
+        ts: 2,
+        session: "inst",
+        kind: "file",
+        tool: "write_file",
+        summary: "/tmp/clean.txt",
+        ok: true,
+        path: "/tmp/clean.txt",
+        before: "clean old content",
+      })
+      const clean = log.lastUndoable()
+      expect(clean?.ts).toBe(2)
+      expect(clean?.before).toBe("clean old content")
+      expect(clean?.beforeRedacted).toBeUndefined()
+    })
   })
 })

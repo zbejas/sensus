@@ -86,6 +86,11 @@ mode while streaming ([`keybindings.md`](keybindings.md)), and the sidebar shows
 - **queue**: the message is held and, once the current generation settles NORMALLY, sent as
   a fresh generation (its own AbortController, context block and turn accounting). An Esc
   abort keeps the queue (the user chose to stop); a rewind drops it.
+- **Host-internal steer**: `ChatSession.steerActive(text)` is the local-only seam used by
+  the daemon's `chat.wrapUp` op (the cloud run wrap-up signal). It bypasses `busySend` and
+  injects into a LIVE controller only: it returns false when idle, controller-less,
+  compacting, or blocked on an approval/plan/ask/sudo prompt, and an undrained internal
+  steer is dropped (never re-dispatched as a fresh generation) when a turn ends abnormally.
 - Both hold a copy of any draft image attachments; the input draft is cleared on accept.
   `/clear` and resume clear the holds.
 

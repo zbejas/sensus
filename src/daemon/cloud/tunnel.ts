@@ -365,6 +365,10 @@ export class CloudTunnel {
         ) {
           features.push("files.read")
         }
+        // Host inventory is a read-only surface requiring the host-local opt-in.
+        if (this.opts.policy.inventory === true && hasScope(this.opts.policy.scopes, "view")) {
+          features.push("host.inventory")
+        }
         this.send(
           {
             t: "hello",

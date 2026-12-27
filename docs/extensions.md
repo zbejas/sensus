@@ -23,7 +23,8 @@ seam so a socket-driven turn cannot bypass the approval gate.
 
 | File | Purpose |
 |---|---|
-| `src/agent/extensions.ts` | The public seam: config/runtime/policy types, the `NoopEventSink` + `UdsEventSink` + `JsonlEventSink`, the frozen event schema v1 (`EventV1`/`toEventV1`), `createEventSink`, `consultApprovalPolicy`, `createApprovalPolicy` |
+| `src/agent/extensions.ts` | The public seam: config/runtime/policy types, the `NoopEventSink` + `UdsEventSink` + `JsonlEventSink`, the frozen event schema v1 (`EventV1`/`toEventV1`), `createEventSink`, `consultApprovalPolicy`, `createApprovalPolicy`; both sinks redact via `src/core/redact.ts` |
+| `src/core/redact.ts` | Shared secret redactor used by both sinks before serialization |
 | `src/agent/chat/chatSession.ts` | Consults the policy in `gateDecision`; emits `command-approved` / `command-denied` / `command-ran` / `memory-write` from `runToolCall` |
 | `src/agent/chat/chatHost.ts` | Builds the policy/sink from config at boot and on every `/reload`; emits `session-start` from `createTabChat` |
 | `src/agent/chat/chatMessages.ts` | `ChatSessionDeps.approvalPolicy` / `.eventSink` / `.sessionId` (the getter seam) |
@@ -78,7 +79,10 @@ interface EventSink {
 
 `emit` is a synchronous hand-off: it MUST return promptly (never block the TUI), MUST NOT
 throw, and MAY drop events under load. The session/host wrap every call anyway, so a
-misbehaving sink can never break a tool call or a reload.
+misbehaving sink can never break a tool call or a reload. Both built-in sinks scrub events
+through `src/core/redact.ts` before serialization (the JSONL sink also redacts free-form
+fields in `toEventV1` before capping); structural fields (`v`, `ts`, `instanceId`,
+`session`, `type`, ids, enums, numbers, booleans) stay untouched.
 
 | Event | Emitted when | Payload highlights |
 |---|---|---|
@@ -137,7 +141,8 @@ fields); `command-approved`/`command-denied` have no v1 counterpart and are drop
 and the optional `turn-complete.reason` is dropped too (the raw seam event / UDS sink and
 the structured daemon log carry it; the v1 schema stays frozen).
 The schema, its emission points, the file cap/rotation, and the no-egress guarantee are in
-[`events.md`](events.md).
+[`events.md`](events.md). Event field values are redacted before the frozen v1 schema is
+written; the schema stays frozen, only the values are scrubbed.
 
 ### Wiring an implementation (the public API)
 

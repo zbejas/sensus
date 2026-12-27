@@ -12,7 +12,7 @@
  *   server -> client: { "type":"evt", "event":"<name>", ... }
  *
  * Ops: terminal.list|open|attach|detach|handover|input|resize|facts|kill;
- * chat.list|open|attach|detach|send|abort|compact|retry; approvals.answer;
+ * chat.list|open|attach|detach|send|abort|compact|retry|wrapUp; approvals.answer;
  * sudo.answer.
  * Events: terminal.output|exit|attached|role|shells|status; chat.state|message|
  * delta|status|plan|error|done; approvals.request|resolved; sudo.request|
@@ -719,6 +719,15 @@ export function createWsEndpoint(deps: WsEndpointDeps): WsEndpoint {
         const chatId = asString(params["chatId"])
         if (chatId === null) return invalid()
         const res = chats.background(chatId)
+        return res.ok ? { ok: true, result: res.result } : res
+      }
+
+      case "chat.wrapUp": {
+        const chats = deps.chats
+        if (chats === undefined) return { ok: false, error: "chats_unavailable" }
+        const chatId = asString(params["chatId"])
+        if (chatId === null) return invalid()
+        const res = chats.wrapUp(chatId)
         return res.ok ? { ok: true, result: res.result } : res
       }
 

@@ -7,13 +7,15 @@
  */
 
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   consultApprovalPolicy,
   createEventSink,
+  JsonlEventSink,
   NoopEventSink,
+  toEventV1,
   UdsEventSink,
   type ApprovalPolicy,
   type ApprovalPolicyContext,
@@ -25,7 +27,7 @@ const shellEvent = (n: number): SensusEvent => ({
   ts: n,
   session: "inst",
   tool: "shell_background",
-  command: `echo ${n}`,
+  command: `echo ${n} token=secretabc123`,
   approval: "confirm",
   agent: "copilot",
   cwd: "/tmp",
@@ -80,6 +82,8 @@ describe("extensions: built-in event sink factory", () => {
       const end = Date.now() + 3000
       while (received.length < 2 && Date.now() < end) await Bun.sleep(10)
       expect(received.map((l) => (JSON.parse(l) as SensusEvent).ts)).toEqual([1, 2])
+      expect(received.join("\n")).not.toContain("secretabc123")
+      expect(received.join("\n")).toContain("[redacted]")
     } finally {
       server.stop(true)
       rmSync(dir, { recursive: true, force: true })
@@ -90,6 +94,77 @@ describe("extensions: built-in event sink factory", () => {
     const missing = new UdsEventSink(join(dir, "absent.sock"), { maxQueue: 8 })
     for (let i = 0; i < 50; i++) missing.emit(shellEvent(i))
     expect(missing.pendingCount()).toBeLessThanOrEqual(8)
+  })
+})
+
+describe("extensions: event redaction", () => {
+  test("toEventV1 and JsonlEventSink scrub secrets while keeping valid v1 JSON", () => {
+    const secret = "AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+    const v1 = toEventV1(
+      {
+        type: "command-ran",
+        ts: 42,
+        session: "inst",
+        tool: "shell_background",
+        command: `curl -H 'Authorization: Bearer abc.def-123' https://alice:pass@example.com?token=tok123 ${secret}`,
+        approval: "confirm",
+        agent: "copilot",
+        cwd: "/tmp",
+        shell: "/bin/bash",
+        ok: true,
+        exitCode: 0,
+      },
+      "instance-123",
+    )
+    expect(v1).not.toBeNull()
+    const rawV1 = JSON.stringify(v1)
+    for (const leak of ["abc.def-123", "pass@example.com", "tok123", secret]) {
+      expect(rawV1).not.toContain(leak)
+    }
+    expect(rawV1).toContain("[redacted]")
+
+    const dir = mkdtempSync(join(tmpdir(), "sensus-ext-jsonl-"))
+    try {
+      const path = join(dir, "events.jsonl")
+      const sink = new JsonlEventSink({ path, instanceId: "instance-123" })
+      sink.emit({
+        type: "command-ran",
+        ts: 1,
+        session: "inst",
+        tool: "shell_background",
+        command: "echo token=secretabc123",
+        approval: "confirm",
+        agent: "copilot",
+        cwd: "/tmp",
+        shell: "/bin/bash",
+        ok: true,
+        exitCode: 0,
+      })
+      sink.emit({
+        type: "error-raised",
+        ts: 2,
+        session: "inst",
+        source: "tool",
+        message: "failed with Bearer abc.def-123",
+        tool: "write_file",
+      })
+      sink.flushSync()
+      const raw = readFileSync(path, "utf8")
+      expect(raw).not.toContain("secretabc123")
+      expect(raw).not.toContain("abc.def-123")
+      const records = raw
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+      expect(records).toHaveLength(2)
+      expect(records[0]?.["v"]).toBe(1)
+      expect(records[0]?.["type"]).toBe("tool.executed")
+      expect(records[0]?.["exitCode"]).toBe(0)
+      expect(records[0]?.["command"]).toBe("echo token=[redacted]")
+      expect(records[1]?.["message"]).toBe("failed with [redacted]")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

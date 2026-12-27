@@ -24,7 +24,8 @@ doc. The per-module sections that follow name the individual files.
 | Path | Purpose | Depth doc |
 |---|---|---|
 | `src/index.tsx` | Entry: CLI dispatch, config load, `--resume`, boot UI (App spawns the first PTY) | this doc (Lifecycle) |
-| `src/cli.ts` | Headless entry points (`--help` / `--version` / `init` / `secrets` / `update` / `daemon`) + nest guard | [`operations.md`](operations.md), [`daemon-api.md`](daemon-api.md) |
+| `src/cli.ts` | Headless entry points (`--help` / `--version` / `init` / `secrets` / `scrub` / `update` / `daemon`) + nest guard | [`operations.md`](operations.md), [`daemon-api.md`](daemon-api.md) |
+| `src/scrub.ts` | `sensus scrub` secret-hygiene pass over Sensus-owned files (dry-run default, atomic `--apply`, `--json`) | [`operations.md`](operations.md) |
 | `src/version.ts` | Re-exports package.json's version (single source of truth) | [`operations.md`](operations.md) |
 | `src/update.ts` | `sensus update`/`upgrade` + the cached launch update alert | [`operations.md`](operations.md) |
 | `src/core/` | Cross-cutting primitives: keymap, command registry, shared helpers | [`keybindings.md`](keybindings.md), this doc |
@@ -69,7 +70,8 @@ the byte stream for status facts and the agent's text tail.
 | `keymap.ts` | The default hotkey table + `KeyActionId`s; `parseKeySpec`/`specLabel`/`resolveKeymap`/`matchKey`/`findAction` (pure, unit-tested) |
 | `keymapRuntime.ts` | Installs the keymap over the renderer via `@opentui/keymap`; consumed keys never reach App's dispatch |
 | `commandCatalog.ts` | The single command registry (label/description/category/slash per command) driving the Ctrl+P palette and keymap metadata |
-| `log.ts` | Structured logging core: the NDJSON `LogRecord` envelope, `Logger`/`createLogger`/`getLogger`/`configureLogger`, levels + severity numbers, redaction, correlation, rotation, the pretty console renderer, `readLogFile`/`parseLogLine` (docs/logging.md) |
+| `log.ts` | Structured logging core: the NDJSON `LogRecord` envelope, `Logger`/`createLogger`/`getLogger`/`configureLogger`, levels + severity numbers, redaction delegation, correlation, rotation, the pretty console renderer, `readLogFile`/`parseLogLine` (docs/logging.md) |
+| `redact.ts` | Shared secret redactor for all persistence boundaries: patterns, high-entropy heuristic with structural-id allowlists, `containsSecret`/`redactText`/`redactValue` + count/result helpers, idempotent bounded traversal (docs/logging.md) |
 
 The keymap↔catalog invariant is enforced by tests: every keymap action has exactly one
 registry row, and every slash hint exists in `SLASH_COMMANDS`. See
@@ -294,9 +296,11 @@ The opt-in cloud tunnel (`cloud/`) is the one control-plane egress exception: af
 typed broker enforcing the host policy through the `TUNNEL_OPS` op → scope table
 (`cloud/ops.ts`). Besides terminal/chat streams it exposes bounded, path-free
 transcript and memory reads; when the host-local `readFiles` flag is set it also exposes
-bounded, read-only file ops constrained to the `allowedCwd` roots. Transcript deletion is
-off unless the host-local `deleteTranscripts` flag is set. It is off until paired, and a
-paired tunnel pins the daemon so the panel can reach it after a reconnect
+bounded, read-only file ops constrained to the `allowedCwd` roots. When the host-local
+`inventory` flag is set it exposes `host.inventory`, a bounded read-only host snapshot
+(fixed commands, sanitized env, no shell or sudo, caps on lists and response). Transcript
+deletion is off unless the host-local `deleteTranscripts` flag is set. It is off until
+paired, and a paired tunnel pins the daemon so the panel can reach it after a reconnect
 ([`auth.md`](auth.md)).
 When pairing runs with no daemon, `cloud pair` installs/enables the matching
 service before waiting for the tunnel: the user unit (attempting lingering), or

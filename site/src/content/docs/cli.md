@@ -84,6 +84,7 @@ sensus cloud scopes --allow view,chat
 sensus cloud scopes --delete-transcripts on|off
 sensus cloud scopes --update on|off
 sensus cloud scopes --read-files on|off
+sensus cloud scopes --inventory on|off
 sensus cloud scopes --allow-cwd '/home/you/projects,/srv/app'
 sensus cloud disable             # keep the pairing, stop the connection
 sensus cloud enable
@@ -164,6 +165,15 @@ listing, read, and search is bounded (including tree traversal, scanned bytes, l
 prefixes for regex matching, and regex patterns that could backtrack catastrophically).
 `--read-files off` turns it back off.
 
+Host inventory is off by default, and none of the pairing presets turns it on. `sensus cloud
+scopes --inventory on` (or `sensus cloud pair --inventory on` when pairing) prints a warning
+and lets the cloud ask this host for a bounded, read-only snapshot of what it serves and
+exposes: served hostnames, network interfaces and public addresses with DNS answers for
+those hostnames, listening ports, firewall openings, and Docker containers, stacks, and
+images. It uses fixed read-only commands without a shell or sudo, caps every list, command
+timeout, command output, and total response, and never returns raw config, labels,
+environment variables, or credentials. `--inventory off` turns it back off.
+
 The scopes are the host's own policy, but the cloud remembers the set approved when you
 paired. `sensus cloud scopes --allow` cannot add scopes beyond that set. To widen a view-only
 pairing, request a new pairing code in the panel, then pair again with the scopes you want:
@@ -197,6 +207,26 @@ sensus triggers tail --follow --type error.raised
 
 Both commands also take `--since` as epoch milliseconds or a date. The logs stay on your
 machine; see [Privacy & data](/docs/privacy/).
+
+## Scrub local logs
+
+Sensus redacts credentials from new logs, transcripts, events and audit entries as they are
+written. Older files, or a secret shape the automatic scrubber did not recognize, can be
+cleaned with `sensus scrub`. It only touches Sensus' own local logs, session transcripts,
+trigger log, audit log and service log; your configuration, secrets store, instance file,
+memory notes and other files are never changed.
+
+```sh
+sensus scrub              # dry run: report what would be redacted
+sensus scrub --json       # same report, machine-readable
+sensus scrub --apply      # rewrite only the affected files
+```
+
+A dry run changes nothing and never prints secret values. `--apply` rewrites only files
+that contain something to redact, using atomic replacement with owner-only permissions.
+Corrupt log lines are kept as they are and reported. Stop the local service first
+(`sensus daemon stop` or `sensus kill`); `--apply` refuses while it is running, while a dry
+run warns. Scrubbing is safe to repeat: once clean, a second run reports nothing to do.
 
 ## Export a session
 

@@ -65,7 +65,7 @@ postures are specified in [`agents.md`](agents.md); MCP in [`mcp.md`](mcp.md); m
 | `src/agent/log.ts` | `componentLogger` — the shared component-scoped logger ([`logging.md`](logging.md)) |
 | `src/agent/memory/types.ts` | The three-store memory data model ([`memory.md`](memory.md)) |
 | `src/agent/memory/store.ts` | The single writer: read/write, hard caps, journal ring-trim |
-| `src/agent/memory/safety.ts` | Secret redaction + injection/invisible-Unicode scans |
+| `src/agent/memory/safety.ts` | Secret detection/redaction delegation to `src/core/redact.ts` + injection/invisible-Unicode scans |
 | `src/agent/memory/hostScan.ts` | The `host_scan` probe whitelist |
 | `src/agent/skills/loader.ts` | Skill discovery, frontmatter parsing, the prompt index ([`skills.md`](skills.md)) |
 | `src/agent/mcp/types.ts` | MCP config/wire types, env-ref expansion, timeout default ([`mcp.md`](mcp.md)) |

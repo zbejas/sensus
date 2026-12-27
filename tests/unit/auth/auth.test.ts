@@ -100,6 +100,14 @@ describe("host policy", () => {
     expect(normalizePolicy({ version: 1, scopes: ["view"], readFiles: "yes" })?.readFiles).toBe(false);
   });
 
+  test("inventory defaults off and only an explicit true opts in", () => {
+    expect(defaultPolicy().inventory).toBe(false);
+    expect(normalizePolicy({ version: 1, scopes: ["view"] })?.inventory).toBe(false);
+    expect(normalizePolicy({ version: 1, scopes: ["view"], inventory: true })?.inventory).toBe(true);
+    expect(normalizePolicy({ version: 1, scopes: ["view"], inventory: 1 })?.inventory).toBe(false);
+    expect(normalizePolicy({ version: 1, scopes: ["view"], inventory: "yes" })?.inventory).toBe(false);
+  });
+
   test("write/read round-trip is 0600 and preserves the allowlist", () => {
     const home = tempHome();
     const policy: AuthPolicy = { ...defaultPolicy(), scopes: ["view", "control"], allowedCwd: [home] };

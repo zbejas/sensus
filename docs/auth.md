@@ -18,15 +18,16 @@ alone cannot authenticate.
 | File | Purpose |
 |---|---|
 | `src/auth/identity.ts` | Ed25519 keypair generation/storage, fingerprint, challenge signing/verification |
-| `src/auth/policy.ts` | Policy schema, default `view`, scope normalization, cwd/file allowlist, `readFiles` opt-in, atomic write |
+| `src/auth/policy.ts` | Policy schema, default `view`, scope normalization, cwd/file allowlist, `readFiles`/`inventory` and other opt-ins, atomic write |
 | `src/auth/scopes.ts` | Canonical scope tags and implied-`view` rules |
 | `src/auth/paths.ts` | `<config>/auth` paths, owner-only JSON writes, root helpers |
 | `src/daemon/cloud/cli.ts` | `sensus cloud pair/status/doctor/enable/disable/unpair` |
 | `src/daemon/cloud/pairing.ts` | Pairing exchange, whoami preflight, approval polling |
 | `src/daemon/cloud/tunnel.ts` | Outbound WSS, challenge signature, heartbeat, reconnect |
 | `src/daemon/cloud/probe.ts` | HTTPS probe of `/api/connector` when a WS upgrade fails (HTTP status/content type) |
-| `src/daemon/cloud/broker.ts` | Typed broker: op allowlist, trust stripping, run lifecycle, bounded transcript/memory/file ops |
-| `src/daemon/cloud/ops.ts` | `TUNNEL_OPS` op → scope (+ `deleteTranscripts`/`updateDaemon`/`readFiles` policy gates) table consulted before the switch |
+| `src/daemon/cloud/broker.ts` | Typed broker: op allowlist, trust stripping, run lifecycle, bounded transcript/memory/file/inventory ops |
+| `src/daemon/cloud/ops.ts` | `TUNNEL_OPS` op → scope (+ `deleteTranscripts`/`updateDaemon`/`readFiles`/`inventory` policy gates) table consulted before the switch |
+| `src/daemon/cloud/inventory.ts` | Bounded read-only host inventory collector (`host.inventory`): fixed commands, sanitized env, caps |
 | `src/daemon/cloud/discovery.ts` / `daemonClient.ts` | Local daemon token/port discovery + one local WS per cloud stream |
 | `src/daemon/cloud/client.ts` | Daemon-owned lifecycle: start/stop/reload, lifetime pin |
 | `src/daemon/cloud/reconcile.ts` | Repairs a missing user or root system service for an existing pairing (update/daemon/TUI boot; never starts a second daemon) |
@@ -42,9 +43,9 @@ alone cannot authenticate.
 
 ```bash
 sensus cloud pair --cloud https://cloud.example [--code ABCD-EFGH] \
-  [--allow view,chat,control,orchestrator] [--allow-root] [--no-wait] \
+  [--allow view,chat,control,orchestrator] [--inventory on|off] [--allow-root] [--no-wait] \
   [--no-service] [--no-linger] [--root|--user]
-sensus cloud scopes [--allow view,chat,control,orchestrator] [--delete-transcripts on|off] [--update on|off] [--read-files on|off] [--allow-cwd <paths>] [--allow-root] [--json]
+sensus cloud scopes [--allow view,chat,control,orchestrator] [--delete-transcripts on|off] [--update on|off] [--read-files on|off] [--inventory on|off] [--allow-cwd <paths>] [--allow-root] [--json]
 sensus cloud status [--json]
 sensus cloud doctor [--json]
 sensus cloud disable | enable | unpair
@@ -91,6 +92,13 @@ sensus cloud disable | enable | unpair
   `terminal.open`'s cwd and the file ops, and are normalized (symlinks resolved when they
   exist) on write through `normalizePolicy`/`normalizeExistingPath`. With `--read-files on`
   but no roots, the ops remain unavailable (`path_not_allowed`).
+- `--inventory on|off` (on `scopes`, or on `pair` when pairing) sets the host-local opt-in
+  for the read-only `host.inventory` op. It is off by default and no pairing preset turns it
+  on. Turning it on prints an explicit warning that the cloud can read served hostnames,
+  network interfaces and public addresses, DNS answers for served hostnames, listening
+  ports, firewall openings, and Docker containers/stacks/images. The collector uses fixed
+  read-only commands without a shell or sudo; it never returns raw config, raw labels,
+  environment variables, or credentials, and is bounded per command and overall.
 - `status` reports the pinned origin, instance, fingerprint, scopes, Unix user/root,
   and the live tunnel state. It never prints the device token or private key. The
   JSON includes the CLI's `home`/`runtimeDir` and a `daemon` object with the
@@ -189,14 +197,16 @@ A pairing as root defaults to the root-owned system unit
   "maxStreams": 8,
   "deleteTranscripts": false,
   "updateDaemon": false,
-  "readFiles": false
+  "readFiles": false,
+  "inventory": false
 }
 ```
 
 `allowedCwd` is both the `terminal.open` cwd allowlist and the roots for the read-only file
 ops; empty means neither is allowed. `readFiles` defaults to `false` and is an explicit
 host-local opt-in; the file ops are also refused with `files_read_disabled` while it is
-off.
+off. `inventory` defaults to `false` and is an explicit host-local opt-in; `host.inventory`
+is refused with `inventory_disabled` while it is off.
 
 `<config>/cloud/connection.json` (`0600`):
 
@@ -252,7 +262,7 @@ always means a second daemon is running for the same config home; stop the dupli
 
 | Scope | Grants |
 |---|---|
-| `view` | Terminal list/attach as observer/detach; chat list/attach; daemon info/health; bounded transcript list/read/export/context; memory list/read; bounded file list/read/grep (only with the `readFiles` opt-in) |
+| `view` | Terminal list/attach as observer/detach; chat list/attach; daemon info/health; bounded transcript list/read/export/context; memory list/read; bounded file list/read/grep (only with the `readFiles` opt-in); bounded host inventory (only with the `inventory` opt-in) |
 | `chat` | Create chats, send, abort, compact, retry, answer `ask_user`, commit plans, answer approvals |
 | `control` | Terminal controller: open/input/resize/facts/detach. No `terminal.kill` from the cloud. Also memory writes and (with `deleteTranscripts`) transcript deletion |
 | `orchestrator` | Headless runs: dedicated shell + chat, prompt, prompt answers, cleanup |
@@ -262,6 +272,16 @@ default the cloud selected for that host. The broker validates it, opens the run
 applies it with the host's own `/yolo` or `/yolo off` command before sending the prompt;
 `inherit` is never sent and any other value is `invalid_request`. This is the same
 cloud-opened-chat default the web UI uses; it does not unblock `chat.setApproval`.
+
+A run's `timeoutSec` (default 600, max 24 h) has two host-side deadlines. At
+`floor(0.8 * timeoutSec * 1000)` the broker sends a fixed, host-authored wrap-up instruction
+to that run's own chat through the local-only `chat.wrapUp` daemon op (not in `TUNNEL_OPS`
+and never cloud-supplied): "Timebox nearly up. Stop starting new commands; report what is
+done, what remains, and current state now." The op steers the running controller regardless
+of `chat.busySend`, never starts a new generation when the chat is idle or the controller is
+absent, skips safely while blocked on an approval/plan/ask/sudo prompt, and drops an
+undrained internal steer on abnormal turn end. The wrap timer is cleared on done, detach,
+timeout, and cleanup; the full timeout still aborts the chat and kills its dedicated shell.
 
 The cloud intersects the host policy with the scopes approved at pairing; the
 host broker still enforces the policy for every op. Restart/reload the daemon after
@@ -280,7 +300,8 @@ first and is never allowed whatever the scopes.
 and `chat.images` always (the embedded broker validates and forwards images and background
 task controls); `transcript.delete` is advertised only when `deleteTranscripts` is true.
 `files.read` is advertised only when `readFiles` is true, `allowedCwd` has at least one
-root, and the policy grants `view` (implied by the default policy). The ops are bounded
+root, and the policy grants `view` (implied by the default policy). `host.inventory` is
+advertised only when `inventory` is true and the policy grants `view`. The ops are bounded
 in-process reads and narrow chat controls of the same data the TUI uses; none of them
 proxies arbitrary REST.
 
@@ -336,6 +357,34 @@ mismatches, invalid ids, and extra fields are `invalid_request`/blocked with typ
 | `file.list` | `view` + `readFiles` | `{ entries, truncated }`; omitted `path` lists the allowed roots as directory entries; `depth` 1–3 (default 1), symlinks listed as `symlink` and never followed, sorted, capped at 500 entries |
 | `file.read` | `view` + `readFiles` | `{ path, offset, limit, content, truncated, more, note? }`; `offset` 1-based (default 1), `limit` 1–2000 (default 500); content capped at 256 KiB UTF-8; files up to 1 MiB read whole, larger files scan at most 8 MiB and stop at a 1 MiB retained-line budget; refuses non-regular files |
 | `file.grep` | `view` + `readFiles` | `{ matches, scannedFiles, truncated }`; `pattern` 1–200 chars, `regex` (default true; invalid or unsafe nested/ambiguous repetition -> `invalid_request`) or literal when `regex:false`, `ignoreCase`; `limit` default 100 max 200 matches, `maxFiles` default 200 max 500; walks at most 2000 entries and 32 levels, regex matches at most 4096 chars per line (longer lines mark `truncated`); skips `.git`/`node_modules`, files over 1 MiB and binary files (NUL in first 8 KiB), scans at most 8 MiB total, clips line text to 300 chars |
+| `host.inventory` | `view` + `inventory` | Read-only bounded host snapshot; takes no params (`invalid_request` otherwise), refused as `inventory_disabled` unless the opt-in is on. Each section carries `status` ∈ `ok`/`unavailable`/`permission_denied`/`timeout`/`truncated` (see below) |
+
+### Host inventory (`host.inventory`)
+
+`host.inventory` is one bounded, read-only snapshot of what this host serves and exposes.
+It accepts no parameters (paths/commands are fixed; non-empty params are `invalid_request`).
+The response is `{ version: 1, generatedAt, truncated, hostnames, network, ports, firewall,
+containers }`, where every section carries a `status` of `ok`, `unavailable`,
+`permission_denied`, `timeout`, or `truncated` and capped, normalized data:
+
+- `hostnames.items`: literal `Host()`/`HostSNI()` hostnames extracted from a fixed list of
+  Traefik config paths and from Docker containers' Traefik router `rule` labels only; raw
+  config, raw labels, and comments are never returned. Capped at 50.
+- `network`: `os.networkInterfaces()` (no external IP HTTP service) with addresses and
+  scopes, global/public interface addresses (capped), and DNS resolution of served
+  hostnames (first 20 hostnames, bounded timeout and answer cap).
+- `ports.items`: listening sockets parsed from fixed `ss -H -lntu` output; capped at 100.
+- `firewall.items`: allow openings normalized from fixed `ufw status`, `nft list ruleset`,
+  and `iptables -S` commands (no sudo); capped at 200.
+- `containers`: normalized containers/stacks/images from fixed `docker ps -a`,
+  `docker compose ls`, and `docker image ls` JSON commands; capped at 50 each. Raw labels,
+  commands, mounts, env, and ConfigFiles paths are dropped.
+
+Every command runs with fixed argv and no shell, a sanitized minimal environment (`PATH`,
+`LANG`, `LC_ALL` only), a 2.5 s timeout, a 64 KiB stdout cap, and a process kill on timeout
+or overflow; stderr is only inspected for a permission-denied class and never returned. The
+whole response is capped (256 KiB). The collector never writes, never uses sudo, and never
+returns raw environment, credentials, config, or command output.
 
 A transcript id is `<instance>/<base>` split on the first `/`; both segments must be a safe
 single path component. Traversal (`../x`, `a/b/c`) is `not_found`. A store-domain refusal
@@ -353,8 +402,8 @@ never fails the tunnel.
 The response is `{ version: 1, profile: { id, name, updatedAt, scopes, deniedFeatures,
 chatApproval, conductorApprovals, maxStreams } | null, serverTime }`. `deniedFeatures` is
 parsed strictly against the known set (`transcript.read`, `transcript.delete`,
-`memory.read`, `memory.write`, `files.read`, `daemon.update`, `chat.tasks`); an unknown feature
-invalidates the pull rather than silently widening. The host caches by
+`memory.read`, `memory.write`, `files.read`, `host.inventory`, `daemon.update`, `chat.tasks`);
+an unknown feature invalidates the pull rather than silently widening. The host caches by
 `profile.updatedAt` and exposes the profile through `/v1/cloud/status` and
 `sensus cloud status`. It intersects the profile's scopes with the local policy and clamps
 `maxStreams`, so a broken or malicious cloud response can only narrow, never widen. A pull

@@ -33,7 +33,8 @@ local-only (D8).
 |---|---|
 | `src/config/config/instance.ts` | `SensusInstance` + `generateInstanceId` (ULID-like) + `readInstance`/`loadOrCreateInstance` (create/refresh/repair) |
 | `src/config/config/paths.ts` | `instancePath(home)`, `eventsPath(dataDir)` — the canonical locations |
-| `src/agent/extensions.ts` | The v1 schema (`EventV1`), the pure `toEventV1` projection, and `JsonlEventSink` (bounded queue + cap/rotate) |
+| `src/agent/extensions.ts` | The v1 schema (`EventV1`), the pure `toEventV1` projection (redacts + caps free-form values), and `JsonlEventSink` (bounded queue + cap/rotate, redacts before serialize) |
+| `src/core/redact.ts` | Shared secret redactor used by event projection/sinks (and logs, sessions, audit, memory, scrub) |
 | `src/agent/chat/chatSession.ts` | Emission points: `addError`, turn settle, file writes, `skill_view`; `endSession` |
 | `src/agent/chat/chatHost.ts` | `session-start` on tab create, `endTabChat` on release |
 | `src/daemon/serve.ts` | Builds `instance.json` at boot, defaults the daemon to the JSONL sink, exposes the identity on `GET /v1/info`, flushes on `stop()` |
@@ -121,8 +122,12 @@ engine) and from a genuine tool failure (not a shell command's non-zero exit),
 `session.ended` when the daemon releases a chat (`ChatRegistry.drop`, i.e.
 `daemon stop`; a chat survives client detach, D4).
 
-Fields are capped at `EVENT_FIELD_MAX` (4096 chars) so one record can never
-grow the log unbounded.
+Fields are capped at `EVENT_FIELD_MAX` (4096 chars) after redaction so one record can never
+grow the log unbounded. Free-form string fields (`command`, `path`, `cwd`, `message`,
+`reason`, `model`, `name`, `tool`, `agent`, `shell`, `source`) are scrubbed by the shared
+redactor before capping; structural envelope/type fields (`v`, `ts`, `instanceId`,
+`session`, `type`, ids, booleans, numbers, exit codes) are never altered. `triggers.jsonl`
+embeds the same projection, so it inherits the redaction.
 
 ### The JSONL sink (`JsonlEventSink`)
 
@@ -189,6 +194,9 @@ unpaired means no egress. No telemetry, no licence check.
   through the `uds` sink and the `/v1/audit` resource.
 - **The daemon owns both artifacts** (D13). The TUI is a client and never
   writes them; only `stop()`/idle-exit flushes the log.
+- **Event values are redacted, not the schema.** The v1 field set stays frozen; the
+  shared redactor scrubs string values before emission. Historical `events.jsonl`/rotated
+  files can be cleaned with `sensus scrub` ([`operations.md`](operations.md)).
 - **Bounded by construction.** Queue (`JSONL_EVENT_QUEUE_MAX`), per-field cap
   (`EVENT_FIELD_MAX`), and rotation (`JSONL_EVENT_MAX_BYTES` → `events.jsonl.1`)
   are the caps; changing any is a schema/behavior change that updates this doc.

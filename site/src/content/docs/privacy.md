@@ -16,7 +16,9 @@ Everything sensus writes lives in your own directories:
   secrets store.
 - **Memory**: the durable notes, host map, and journal the agent keeps.
 - **Sessions**: the transcripts of your chats.
-- **Logs**: the local event, trigger, and service logs, kept for you to read.
+- **Logs**: the local event, trigger, and service logs, kept for you to read. Secrets are
+  redacted from new logs and transcripts as they are written; you can clean existing local
+  files with `sensus scrub` (see [CLI](/docs/cli/)).
 
 See [Configuration](/docs/configuration/) for where each file lives, and
 [Memory](/docs/memory/) for what the agent remembers.

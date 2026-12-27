@@ -554,6 +554,7 @@ and lists it after chats with content, and a lone pane is re-attached silently
 | `chat.trustRevokeAll` | `{ chatId }` | `{ ok: true }` |
 | `chat.background` | `{ chatId }` | `{ ok: true, jobId }` - promote the newest running foreground hidden-shell call to a background job (Ctrl+B / "Move to background"); errors `no_running_foreground_command`, `command_already_finished` |
 | `chat.taskKill` | `{ chatId, taskId }` | `{ ok: true }` - kill one of this chat's background shell jobs or subagent tasks; errors `task_not_found`, `invalid_request` |
+| `chat.wrapUp` | `{ chatId }` | `{ steered }` - local-only host signal (never in `TUNNEL_OPS`): steer the ACTIVE controller with the fixed host wrap-up text; never starts an idle turn, skips prompts/compaction, and is absent from tunnel ops |
 | `chat.planAnswer` | `{ chatId, messageId, decisions: [{ callId, accept }] }` | `{ ok: true }` |
 | `approvals.answer` | `{ chatId, callId, action: "accept"\|"reject", addPrefix?, addToSession?, trust? }` | `{ ok: true }` |
 | `sudo.answer` | `{ chatId, requestId, password }` | `{ ok: true }` |

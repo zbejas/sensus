@@ -17,7 +17,7 @@ export interface TunnelOpSpec {
   /** Host-local scope the policy must grant (`view`, `chat`, `control`, `orchestrator`). */
   scope: Scope
   /** Optional host-local policy boolean that must be `true` for this op. */
-  policyFlag?: "deleteTranscripts" | "updateDaemon" | "readFiles"
+  policyFlag?: "deleteTranscripts" | "updateDaemon" | "readFiles" | "inventory"
 }
 
 /**
@@ -52,6 +52,8 @@ export const TUNNEL_OPS: Readonly<Record<string, TunnelOpSpec>> = Object.freeze(
   "file.list": { scope: "view", policyFlag: "readFiles" },
   "file.read": { scope: "view", policyFlag: "readFiles" },
   "file.grep": { scope: "view", policyFlag: "readFiles" },
+  // Bounded, read-only host inventory: `view` plus the host-local opt-in.
+  "host.inventory": { scope: "view", policyFlag: "inventory" },
 })
 
 /** The known RPC op names (tests + docs drift checks). */

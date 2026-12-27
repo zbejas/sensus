@@ -617,6 +617,17 @@ describe("daemon chat: chat.send mode (P4a gap 2)", () => {
       expect(busy.result).toMatchObject({ accepted: false, mode: "busy" })
 
       expect((await client.request("chat.abort", { chatId })).ok).toBe(true)
+      expect((await client.request("chat.wrapUp", { chatId: "missing" })).error).toBe("chat_not_found")
+
+      // Local-only wrap-up op on an idle chat never starts a turn or appends a message.
+      const idleOpen = await client.request("chat.open", { model: "plain-model" })
+      const idleId = String((idleOpen.result as Frame).chatId)
+      const reqMark = server.requests.length
+      expect((await client.request("chat.wrapUp", { chatId: idleId })).result).toEqual({ steered: false })
+      await Bun.sleep(50)
+      expect(server.requests.length).toBe(reqMark)
+      const idleState = await client.request("chat.attach", { chatId: idleId })
+      expect((idleState.result as Frame).state).toMatchObject({ status: "idle", messages: [] })
     } finally {
       client.close()
       daemon.cleanup()
